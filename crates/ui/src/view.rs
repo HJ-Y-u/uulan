@@ -17,7 +17,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IndexPath, Sizable as _, Theme
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use uulan_core::config::{Appearance, CodecPref, Quality, Resolution, SavedHost, FPS_CHOICES};
-use uulan_core::discovery::Found;
+use uulan_core::discovery::{Found, FAR};
 use uulan_core::keymap::{KeyMap, ModKey};
 use uulan_core::proto::{DisplayInfo, OS_MAC, OS_WINDOWS};
 
@@ -709,6 +709,7 @@ impl MainView {
         let addr = f.addr.to_string();
         let shown = match (f.via, f.mac_via) {
             ("", "") => addr.clone(),
+            (FAR, _) => format!("{addr}  ·  {FAR}"),
             (l, "") => format!("{addr}  ·  本机{l}"),
             ("", m) => format!("{addr}  ·  对方{m}"),
             (l, m) => format!("{addr}  ·  本机{l} → 对方{m}"),
