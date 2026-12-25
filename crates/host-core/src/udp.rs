@@ -8,6 +8,7 @@ use crate::telemetry::ClientTelemetry;
 use anyhow::{Context, Result};
 use uulan_core::net::now_us;
 use uulan_core::proto::*;
+use uulan_core::secure::{Opener, Sealer};
 use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::rc::Rc;
@@ -39,13 +40,25 @@ pub struct Handlers {
 #[derive(Default)]
 struct Peer {
     token: u32,
+    /// Where its packets must come from, unless they are encrypted (then being able to open them is
+    /// what counts: behind some routers the media comes from another address than the connection).
     allowed: Option<Ipv4Addr>,
+    /// An encrypted session's keys.
+    open: Option<Opener>,
+    seal: Option<Arc<Sealer>>,
     addr: Option<SocketAddr>,
     telemetry: bool,
     last_mouse_seq: u32,
     /// When the last packet of this session arrived (now_us).
     last_rx_us: u64,
     handlers: Option<Arc<Handlers>>,
+}
+
+/// Where to send, and how.
+#[derive(Clone)]
+struct Target {
+    addr: SocketAddr,
+    seal: Option<Arc<Sealer>>,
 }
 
 struct VideoJob {
@@ -217,12 +230,16 @@ impl Udp {
         }
     }
 
-    pub fn begin_session(&self, token: u32, ip: Ipv4Addr, telemetry: bool, h: Handlers) {
+    /// `keys`: of an encrypted session.
+    pub fn begin_session(&self, token: u32, ip: Ipv4Addr, telemetry: bool, keys: Option<(Sealer, Opener)>, h: Handlers) {
+        let (seal, open) = keys.unzip();
         {
             let mut p = self.peer.write().unwrap();
             *p = Peer {
                 token,
                 allowed: Some(ip),
+                open,
+                seal: seal.map(Arc::new),
                 addr: None,
                 telemetry,
                 last_mouse_seq: 0,
@@ -358,23 +375,38 @@ impl Udp {
             }
             let recv_us = now_us();
             if n >= 8 {
-                self.handle(&buf[..n], from, recv_us);
+                self.handle(&mut buf[..n], from, recv_us);
             }
         }
     }
 
-    fn handle(&self, p: &[u8], from: SocketAddr, recv_us: u64) {
+    fn handle(&self, p: &mut [u8], from: SocketAddr, recv_us: u64) {
         let mut r = Reader::new(p);
         let (Some(MAGIC), Some(ty), Some(_), Some(tok)) = (r.u16(), r.u8(), r.u8(), r.u32()) else { return };
         let SocketAddr::V4(from4) = from else { return };
-        let (cur, telem, handlers) = {
+        let (p, cur, telem, handlers, to) = {
             let mut pr = self.peer.write().unwrap();
-            if pr.token == 0 || tok != pr.token || pr.allowed != Some(*from4.ip()) {
+            if pr.token == 0 || tok != pr.token {
                 return;
             }
+            let from_there = pr.allowed == Some(*from4.ip());
+            let p = match &mut pr.open {
+                Some(open) => {
+                    let Some(p) = open.packet(p) else { return };
+                    p
+                }
+                None if !from_there => return,
+                None => &*p,
+            };
+            // (The viewer pings from the socket it receives on. A router on the way gave it another port.)
+            if ty == U_PING && pr.open.is_some() && pr.addr.is_some_and(|a| a != from) {
+                log(format!("client UDP endpoint now {from}"));
+                pr.addr = Some(from);
+            }
             pr.last_rx_us = recv_us;
-            (pr.token, pr.telemetry, pr.handlers.clone())
+            (p, pr.token, pr.telemetry, pr.handlers.clone(), Target { addr: from, seal: pr.seal.clone() })
         };
+        let mut r = Reader::new(&p[8..]);
         match ty {
             U_HELLO => {
                 let is_new = {
@@ -440,7 +472,7 @@ impl Udp {
                     w.u64(recv_us);
                 }
                 w.u64(now_us());
-                let _ = self.sock.send_to(&w.0, from);
+                self.send_raw(&w.0, &to);
             }
             U_TELEMETRY if telem => {
                 if let (Some(t), Some(h)) = (ClientTelemetry::parse(&p[8..]), handlers) {
@@ -460,12 +492,23 @@ impl Udp {
         self.cv.notify_one();
     }
 
-    fn target(&self) -> (Option<SocketAddr>, u32) {
+    fn target(&self) -> (Option<Target>, u32) {
         let p = self.peer.read().unwrap();
-        (p.addr, p.token)
+        (p.addr.map(|addr| Target { addr, seal: p.seal.clone() }), p.token)
     }
 
-    fn send_raw(&self, pkt: &[u8], to: SocketAddr) {
+    fn send_raw(&self, pkt: &[u8], to: &Target) {
+        thread_local!(static SEALED: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) });
+        match &to.seal {
+            Some(seal) => SEALED.with_borrow_mut(|out| {
+                seal.packet(pkt, out);
+                self.send_bytes(out, to.addr);
+            }),
+            None => self.send_bytes(pkt, to.addr),
+        }
+    }
+
+    fn send_bytes(&self, pkt: &[u8], to: SocketAddr) {
         for attempt in 0..4 {
             match self.sock.send_to(pkt, to) {
                 Ok(_) => return,
@@ -632,7 +675,7 @@ impl Sender {
         }
     }
 
-    fn send_fragment(&mut self, e: &Entry, idx: usize, to: SocketAddr) -> usize {
+    fn send_fragment(&mut self, e: &Entry, idx: usize, to: &Target) -> usize {
         let start = idx * e.unit;
         let end = (start + e.unit).min(e.data.len());
         let n = end.saturating_sub(start);
@@ -664,12 +707,12 @@ impl Sender {
         }
         for (seq, tok) in audio_nacks {
             if let Some((_, pkt)) = self.sound.iter().find(|(s, _)| *s == seq && tok == cur) {
-                self.udp.send_raw(pkt, to);
+                self.udp.send_raw(pkt, &to);
             }
         }
         for (seq, pkt, tok) in audio {
             if tok == cur {
-                self.udp.send_raw(&pkt, to);
+                self.udp.send_raw(&pkt, &to);
                 if self.sound.len() == SOUND_HISTORY {
                     self.sound.pop_front();
                 }
@@ -706,7 +749,7 @@ impl Sender {
                     if !fresh(&e, i, &mut deduped) {
                         continue;
                     }
-                    let len = self.send_fragment(&e, i, to);
+                    let len = self.send_fragment(&e, i, &to);
                     retrans += 1;
                     self.charge(len + 42, limit > 4);
                 }
@@ -714,7 +757,7 @@ impl Sender {
                 let pace = idx.len() > 4;
                 for i in idx {
                     if (i as usize) < limit && fresh(&e, i as usize, &mut deduped) {
-                        let len = self.send_fragment(&e, i as usize, to);
+                        let len = self.send_fragment(&e, i as usize, &to);
                         retrans += 1;
                         self.charge(len + 42, pace);
                     }
@@ -766,7 +809,7 @@ impl Sender {
         let paced = count > 16;
         let mut unsent = total;
         for i in 0..count {
-            let len = self.send_fragment(&e, i, to);
+            let len = self.send_fragment(&e, i, &to);
             e.sent.set(i + 1);
             let payload = (len - VIDEO_HEADER) as i64;
             unsent -= payload;
@@ -817,7 +860,7 @@ impl Sender {
         }
         let mut w = Writer::with_capacity(12);
         w.udp_header(U_HEARTBEAT, 0, cur).u32(self.last_frame_id);
-        self.udp.send_raw(&w.0, to);
+        self.udp.send_raw(&w.0, &to);
     }
 }
 
@@ -836,7 +879,7 @@ mod tests {
             mouse_rel: Box::new(|_, _| {}),
             telemetry: Box::new(|_| {}),
         };
-        udp.begin_session(TOKEN, Ipv4Addr::LOCALHOST, true, handlers);
+        udp.begin_session(TOKEN, Ipv4Addr::LOCALHOST, true, None, handlers);
         let viewer = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
         viewer.connect(("127.0.0.1", udp.port)).unwrap();
         (udp, viewer)

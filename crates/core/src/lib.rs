@@ -10,6 +10,7 @@ pub mod clip_watch;
 pub mod config;
 pub mod device;
 pub mod keymap;
+pub mod known;
 pub mod discovery;
 pub mod files;
 pub mod headless;
@@ -18,15 +19,20 @@ pub mod overlay;
 pub mod placement;
 pub mod proto;
 pub mod regions;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod secure;
 pub mod session;
 pub mod session_ui;
 #[cfg(feature = "pictures")]
 pub mod srgb;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod testlink;
 pub mod tunnel;
 pub mod update;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm;
 pub mod wetype;
+pub mod wire;
 pub mod work;
 
 use std::sync::OnceLock;

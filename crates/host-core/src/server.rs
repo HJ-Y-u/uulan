@@ -10,7 +10,7 @@ use crate::{log, reason};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use uulan_core::proto::*;
@@ -90,6 +90,8 @@ pub struct Server {
     /// Whether the newest session has let go of everything.
     last: Mutex<Option<Arc<Over>>>,
     held: Mutex<Held>,
+    pub(crate) guesses: Mutex<crate::guess::Guesses>,
+    waiting: Arc<AtomicUsize>,
     on_status: Mutex<Option<StatusFn>>,
     pub(crate) tlog: Option<Arc<TelemetryLog>>,
 }
@@ -116,6 +118,8 @@ impl Server {
             tunnels: Mutex::default(),
             last: Mutex::new(None),
             held: Mutex::default(),
+            guesses: Mutex::default(),
+            waiting: Arc::default(),
             on_status: Mutex::new(None),
             tlog: opts.telemetry_log.clone().map(TelemetryLog::open),
             opts: Options { port: tcp_port, ..opts },
@@ -137,8 +141,10 @@ impl Server {
                         .spawn(move || session::refuse_off(stream, &why));
                     continue;
                 }
+                // More than a few that don't say who they are: somebody is filling the host up.
+                let Some(waiting) = Waiting::new(&s.waiting) else { continue };
                 let s = s.clone();
-                let _ = std::thread::Builder::new().name("host-session".into()).spawn(move || session::run(s, stream));
+                let _ = std::thread::Builder::new().name("host-session".into()).spawn(move || session::run(s, stream, waiting));
             }
         })?;
         if let Some(t) = &server.tlog {
@@ -278,6 +284,10 @@ impl Server {
         }
     }
 
+    pub(crate) fn password(&self) -> Vec<u8> {
+        self.password.lock().unwrap().as_bytes().to_vec()
+    }
+
     pub fn password_matches(&self, pw: &[u8]) -> bool {
         crate::hello::constant_time_eq(pw, self.password.lock().unwrap().as_bytes())
     }
@@ -332,6 +342,24 @@ impl Server {
     }
 }
 
+/// A connection that hasn't shown the password yet.
+pub(crate) struct Waiting(Arc<AtomicUsize>);
+
+impl Waiting {
+    const MOST: usize = 32;
+
+    fn new(count: &Arc<AtomicUsize>) -> Option<Waiting> {
+        let w = Waiting(count.clone());
+        (count.fetch_add(1, Relaxed) < Self::MOST).then_some(w)
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
+
 /// See [`Server::tunnel`].
 pub struct Tunnel {
     server: Arc<Server>,
@@ -371,6 +399,10 @@ fn start_discovery(server: &Arc<Server>, port: u16, tcp_port: u16) -> Result<()>
             let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
             let mut r = Reader::new(&buf[..n]);
             if r.u16() != Some(MAGIC) || r.u8() != Some(D_REQUEST) || !enabled.load(Relaxed) {
+                continue;
+            }
+            // Not for the open internet: it says a lot about this computer, to whoever asks.
+            if matches!(from, SocketAddr::V4(a) if uulan_core::discovery::is_public(*a.ip())) {
                 continue;
             }
             let _ = sock.send_to(&discovery_reply(&*host, tcp_port), from);

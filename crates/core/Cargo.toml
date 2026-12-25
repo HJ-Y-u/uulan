@@ -25,6 +25,9 @@ pictures = ["dep:image", "dep:moxcms", "dep:png"]
 # (A browser has no sockets, and socket2 doesn't build there.)
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 socket2 = "0.5"
+# Encrypted sessions (secure): the password exchange, then AES-GCM and the keys for it.
+spake2 = "0.4"
+ring = "0.17"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

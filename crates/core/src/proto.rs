@@ -117,6 +117,10 @@ pub const T_CHROMA: u8 = 0x26;
 /// small ones do (a VPN or tunnel with a small MTU that drops them without a word). Older hosts
 /// ignore it.
 pub const T_SMALL_PACKETS: u8 = 0x27;
+/// The first message each way of an encrypted session (`secure`): u8 version, then this side's half
+/// of the password exchange. The Hello follows encrypted, without the password. A host from before it
+/// closes the connection.
+pub const T_SECURE: u8 = 0x2C;
 pub const BYE_REPLACED: u8 = 1;
 pub const BYE_CLOSED_ON_HOST: u8 = 2;
 /// The viewer closes this connection only to make the next one (new settings): its privacy screen
