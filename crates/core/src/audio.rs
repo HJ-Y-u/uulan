@@ -48,6 +48,9 @@ pub struct AudioQueue {
     pub lost: AtomicU64,
     /// Times the queue ran dry in the middle of the sound.
     pub dropouts: AtomicU64,
+    /// Lost packets are put together again from others up to this much later (0: they aren't): the
+    /// queue holds that much.
+    pub repair_ms: AtomicU64,
     /// Packets are missing (so that `missing` costs nothing while none are).
     holes: AtomicBool,
 }
@@ -79,6 +82,8 @@ struct Inner {
     /// How late a packet came that found the queue dry (ms), or that the source had paused.
     dry: Option<Dry>,
     last_arrival_us: u64,
+    /// At least this is left after the tightest pull, if more than SPARE_MS.
+    spare_ms: f64,
     /// Wait for this much before playing (ms): what the queue usually holds, more after a dropout.
     start_ms: f64,
     /// Frames consumed for each one played.
@@ -130,6 +135,7 @@ impl AudioQueue {
         }
         self.packets.fetch_add(1, Relaxed);
         i.arrived(capture_us, now_us);
+        i.spare_ms = self.repair_ms.load(Relaxed) as f64;
         let packet = Packet { capture_us, pcm };
         match i.next.map(|n| seq.wrapping_sub(n) as i32) {
             Some(d) if (-FAR..0).contains(&d) => return, // a copy, or covered up by now
@@ -150,7 +156,7 @@ impl AudioQueue {
         i.append_ahead();
         self.holes.store(!i.ahead.is_empty(), Relaxed);
         if i.level_ms() > MAX_MS {
-            let surplus = i.frames(i.level_ms() - i.start_ms.max(SPARE_MS));
+            let surplus = i.frames(i.level_ms() - i.start_ms.max(i.spare()));
             i.skip(surplus);
         }
     }
@@ -254,6 +260,10 @@ impl AudioQueue {
 impl Inner {
     fn frames(&self, ms: f64) -> usize {
         (ms.max(0.0) * self.rate as f64 / 1000.0) as usize
+    }
+
+    fn spare(&self) -> f64 {
+        self.spare_ms.max(SPARE_MS)
     }
 
     fn ms(&self, frames: f64) -> f64 {
@@ -376,7 +386,7 @@ impl Inner {
     fn ready(&mut self, prebuffer_ms: f64) -> bool {
         if let Some(Dry::Late(ms)) = self.dry {
             // Next time a delay like this finds enough.
-            self.start_ms = (self.start_ms + 5.0).max(ms + SPARE_MS);
+            self.start_ms = (self.start_ms + 5.0).max(ms + self.spare());
             self.dry = Some(Dry::Paused);
         }
         self.start_ms = self.start_ms.clamp(prebuffer_ms, MAX_START_MS.max(prebuffer_ms));
@@ -390,7 +400,7 @@ impl Inner {
         self.speed = 1.0;
         self.gained = 0.0;
         self.period_frames = 0;
-        self.least = VecDeque::from([self.frames(SPARE_MS) as f64]);
+        self.least = VecDeque::from([self.frames(self.spare()) as f64]);
         true
     }
 
@@ -412,7 +422,7 @@ impl Inner {
         let left = level - want as f64 - self.gained;
         self.least[0] = self.least[0].min(left);
         let least = self.least.iter().copied().fold(f64::INFINITY, f64::min) + self.gained;
-        let bend = ((self.ms(least) - SPARE_MS) * BEND_PER_MS).clamp(-MAX_BEND, MAX_BEND);
+        let bend = ((self.ms(least) - self.spare()) * BEND_PER_MS).clamp(-MAX_BEND, MAX_BEND);
         // From nothing to the most in 200 ms.
         let step = MAX_BEND * t / 200.0;
         self.speed += (1.0 + bend - self.speed).clamp(-step, step);

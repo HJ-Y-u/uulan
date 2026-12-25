@@ -12,6 +12,7 @@ pub mod device;
 pub mod keymap;
 pub mod known;
 pub mod discovery;
+pub mod fec;
 pub mod files;
 pub mod headless;
 pub mod net;

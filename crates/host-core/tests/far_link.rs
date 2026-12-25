@@ -1,0 +1,268 @@
+//! The engine and the real viewer over stand-ins for far links (uulan_core::testlink): what
+//! arrives, how late, and how steadily. `cargo test --release --test far_link -- --ignored
+//! --nocapture` prints the table for the links below (`UULAN_FAR_SECS`: how long each runs).
+
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use uulan_core::net::{self, Params};
+use uulan_core::proto::*;
+use uulan_core::testlink::Spec;
+use uulan_host_core::*;
+
+const SIZE: (u32, u32) = (1920, 1080);
+
+struct FakeHost;
+
+impl Host for FakeHost {
+    fn os(&self) -> u8 {
+        OS_MAC
+    }
+    fn caps(&self) -> u32 {
+        CAP_SMALL_PACKETS | CAP_STREAM_RESIZE
+    }
+    fn name(&self) -> String {
+        "far".into()
+    }
+    fn displays(&self) -> Vec<DisplayInfo> {
+        vec![DisplayInfo { id: 1, width: SIZE.0 as u16, height: SIZE.1 as u16, main: true, name: "Fake".into() }]
+    }
+    fn open(&self, _: &DisplayRequest, link: Arc<SessionLink>, _: Option<Kept>) -> Result<Box<dyn HostSession>, Refusal> {
+        Ok(Box::new(FakeSession(link)))
+    }
+}
+
+struct FakeSession(Arc<SessionLink>);
+
+impl HostSession for FakeSession {
+    fn displays(&self) -> Vec<DisplayInfo> {
+        FakeHost.displays()
+    }
+    fn display(&self) -> (u32, String) {
+        (1, "Fake".into())
+    }
+    fn start_video(&self, spec: VideoSpec, out: FrameOut) -> anyhow::Result<Arc<dyn Video>> {
+        let (fps, kbps) = (spec.rates)(SIZE, SIZE);
+        let v = Arc::new(FakeVideo {
+            info: Mutex::new(VideoInfo { native: SIZE, base: SIZE, size: SIZE, hevc: true, encoder: "fake".into(), ..Default::default() }),
+            fps: AtomicU32::new(fps),
+            kbps: AtomicU32::new(kbps),
+            next_id: AtomicU32::new(1),
+            key: AtomicBool::new(true),
+            stop: AtomicBool::new(false),
+            encoded: AtomicU32::new(0),
+        });
+        let (v2, link) = (v.clone(), self.0.clone());
+        std::thread::spawn(move || v2.run(out, link));
+        Ok(v)
+    }
+    fn input(&self) -> Option<Arc<dyn Input>> {
+        None
+    }
+    fn stop(&self) {}
+}
+
+struct FakeVideo {
+    info: Mutex<VideoInfo>,
+    fps: AtomicU32,
+    kbps: AtomicU32,
+    next_id: AtomicU32,
+    key: AtomicBool,
+    stop: AtomicBool,
+    encoded: AtomicU32,
+}
+
+impl FakeVideo {
+    /// A busy screen: every frame about its share of the bitrate, a keyframe five times that.
+    fn run(&self, out: FrameOut, link: Arc<SessionLink>) {
+        let mut next = Instant::now();
+        while !self.stop.load(Relaxed) && !link.stopped() {
+            let fps = self.fps.load(Relaxed).max(1);
+            next += Duration::from_micros(1_000_000 / fps as u64);
+            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+            // Like the encoders: no new capture while the last ones still wait to be sent.
+            if out.backlog_us() > udp::BACKLOG_HOLD_US {
+                continue;
+            }
+            let id = self.next_id.fetch_add(1, Relaxed);
+            let key = self.key.swap(false, Relaxed) || id == 1;
+            let mean = self.kbps.load(Relaxed) as usize * 125 / fps as usize;
+            let size = mean * (70 + (id as usize * 37) % 60) / 100 * if key { 5 } else { 1 };
+            let mut data = vec![id as u8; size.max(64)];
+            let t = net::now_us();
+            data[..8].copy_from_slice(&t.to_le_bytes());
+            out.send_frame(data, key, t, t, id);
+            self.encoded.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+impl Video for FakeVideo {
+    fn info(&self) -> VideoInfo {
+        self.info.lock().unwrap().clone()
+    }
+    fn set_rate(&self, fps: u32, kbps: u32) {
+        self.fps.store(fps, Relaxed);
+        self.kbps.store(kbps, Relaxed);
+    }
+    fn resize(&self, size: (u32, u32), fps: u32, kbps: u32, announce: Box<dyn FnOnce(u32, bool) + Send>) -> anyhow::Result<()> {
+        self.info.lock().unwrap().size = size;
+        self.set_rate(fps, kbps);
+        announce(self.next_id.load(Relaxed), false);
+        self.key.store(true, Relaxed);
+        Ok(())
+    }
+    fn request_keyframe(&self) {
+        self.key.store(true, Relaxed);
+    }
+    fn take_stats(&self) -> VideoStats {
+        let n = self.encoded.swap(0, Relaxed);
+        VideoStats { captured: n, encoded: n, ..Default::default() }
+    }
+    fn stop(&self) {
+        self.stop.store(true, Relaxed);
+    }
+}
+
+fn params() -> Params {
+    Params {
+        width: 0,
+        height: 0,
+        fps: 60,
+        bitrate_kbps: 40_000,
+        hevc: true,
+        prefer_hevc: false,
+        chroma_444: false,
+        cursor_in_video: true,
+        audio: false,
+        clipboard: false,
+        display_id: 0,
+        password: "pw".into(),
+        keys: uulan_core::keymap::KeyMap::DIRECT,
+        viewport: None,
+        screen: None,
+        regions: false,
+        sharp_pointer: false,
+        resume_privacy: false,
+    }
+}
+
+#[derive(Debug, Default)]
+struct Seen {
+    /// Until the first picture.
+    first_ms: f64,
+    fps: f64,
+    /// Capture to whole at the viewer.
+    late_ms: [f64; 3],
+    /// Times nothing new came for 100 ms, and the time that took in all.
+    freezes: usize,
+    frozen_ms: f64,
+    keyframes_asked: u64,
+    dropped: u64,
+    /// The bitrate aimed for, at the end.
+    mbit: f64,
+}
+
+/// `settle`: seconds left out of everything but `first_ms`.
+fn watch(link: Option<Spec>, settle: f64, secs: f64) -> Seen {
+    let opts = Options { port: 0, password: "pw".into(), discovery: false, ..Default::default() };
+    let server = Server::start(Arc::new(FakeHost), opts).unwrap();
+    let t0 = Instant::now();
+    let client = net::connect_over("127.0.0.1", server.port(), &params(), link).unwrap();
+    client.signal_video_ready();
+    let mut s = Seen::default();
+    let (mut late, mut last, mut n) = (Vec::new(), None::<Instant>, 0);
+    let mut settled = false;
+    let trace = std::env::var_os("UULAN_FAR_LINK").is_some();
+    let (mut half, mut worst, mut frames) = (Instant::now(), 0.0f64, 0);
+    while t0.elapsed().as_secs_f64() < settle + secs {
+        if !settled && t0.elapsed().as_secs_f64() >= settle {
+            settled = true;
+            client.stats.take();
+        }
+        let Ok(f) = client.frames.recv_timeout(Duration::from_millis(50)) else { continue };
+        let now = Instant::now();
+        if trace {
+            worst = worst.max((net::now_us() - u64::from_le_bytes(f.data[..8].try_into().unwrap())) as f64 / 1000.0);
+            frames += 1;
+            if half.elapsed().as_millis() >= 500 {
+                let st = &client.stats;
+                println!(
+                    "{:5.1} s: {frames} frames, up to {worst:.0} ms late, target {:.1} Mbit/s, {} repaired, {} asked for, {} dropped",
+                    t0.elapsed().as_secs_f64(),
+                    st.target_kbps.load(Relaxed) as f64 / 1000.0,
+                    st.repaired.load(Relaxed),
+                    st.nacks.load(Relaxed),
+                    st.dropped.load(Relaxed)
+                );
+                (half, worst, frames) = (Instant::now(), 0.0, 0);
+            }
+        }
+        if last.is_none() {
+            s.first_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        }
+        if settled {
+            n += 1;
+            late.push((net::now_us() - u64::from_le_bytes(f.data[..8].try_into().unwrap())) as f64 / 1000.0);
+            let gap = last.map_or(0.0, |l| (now - l).as_secs_f64() * 1000.0);
+            if gap > 100.0 {
+                s.freezes += 1;
+                s.frozen_ms += gap;
+            }
+        }
+        last = Some(now);
+    }
+    // Still nothing at the end.
+    let gap = last.map_or(secs * 1000.0, |l| l.elapsed().as_secs_f64() * 1000.0);
+    if gap > 100.0 {
+        s.freezes += 1;
+        s.frozen_ms += gap;
+    }
+    late.sort_by(f64::total_cmp);
+    if !late.is_empty() {
+        s.late_ms = [0.5, 0.95, 0.99].map(|q| late[((late.len() - 1) as f64 * q) as usize]);
+    }
+    s.fps = n as f64 / secs;
+    let st = client.stats.take();
+    (s.keyframes_asked, s.dropped, s.mbit) = (st.keyframe_requests, st.dropped, st.target_kbps as f64 / 1000.0);
+    drop(client);
+    server.disconnect();
+    s
+}
+
+const LINKS: &[(&str, &str)] = &[
+    ("同一局域网", ""),
+    ("局域网 2% 丢包", "rtt=2,loss=2"),
+    ("同城", "rtt=20,loss=0.5,mbit=50"),
+    ("跨省", "rtt=50,loss=1,mbit=30"),
+    ("跨省 上行窄", "rtt=50,loss=1,mbit=10"),
+    ("跨省 丢包重", "rtt=60,loss=5,burst=2,mbit=30"),
+    ("跨国", "rtt=120,loss=2,mbit=30"),
+    ("跨洋", "rtt=200,loss=2,burst=2,mbit=20"),
+];
+
+#[test]
+#[ignore = "takes half a minute; prints a table"]
+fn table() {
+    let secs = std::env::var("UULAN_FAR_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(15.0);
+    // At the same time: each is a few percent of a core.
+    // UULAN_FAR_LINK: only this one, and what happens on it every half second.
+    let only = std::env::var("UULAN_FAR_LINK").ok();
+    let runs: Vec<_> = LINKS
+        .iter()
+        .filter(|(name, _)| only.as_ref().is_none_or(|o| o == name))
+        .map(|(name, link)| {
+            let link = (!link.is_empty()).then(|| Spec::parse(link).unwrap());
+            (name, std::thread::spawn(move || watch(link, 5.0, secs)))
+        })
+        .collect();
+    println!("| 线路 | 首帧 ms | 帧率 | 延迟 中位/95%/99% ms | 卡顿次数 | 卡住 ms | 要关键帧 | 丢帧 | 目标 Mbit/s |");
+    for (name, r) in runs {
+        let s = r.join().unwrap();
+        let [a, b, c] = s.late_ms;
+        println!(
+            "| {name} | {:.0} | {:.1} | {a:.0} / {b:.0} / {c:.0} | {} | {:.0} | {} | {} | {:.1} |",
+            s.first_ms, s.fps, s.freezes, s.frozen_ms, s.keyframes_asked, s.dropped, s.mbit
+        );
+    }
+}

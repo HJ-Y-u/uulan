@@ -19,9 +19,13 @@ use std::time::{Duration, Instant};
 
 const VIDEO_HEADER: usize = 24;
 const HISTORY: usize = 32;
+/// On a far link frames are kept until the viewer can't want them any more, but not more than this.
+const FAR_HISTORY: usize = 256;
 /// Sound packets kept for the viewer to ask for again: about half a second.
 const SOUND_HISTORY: usize = 100;
 pub const DEFAULT_PACE_MBPS: u64 = 750;
+const MIN_PACE_MBPS: u64 = 2;
+const MAX_EXTRA_ROWS: f64 = 4.0;
 /// The Mac encoders hold new captures while more than this waits to be sent ([`Udp::backlog_us`];
 /// `VideoEncoder.backlogLimitUs` in Swift): a slow link gets the freshest capture once it drains.
 pub const BACKLOG_HOLD_US: u64 = 25_000;
@@ -98,6 +102,7 @@ pub struct Stats {
     /// NACKed fragments not resent because they just went out (RTX_DEDUPE_US, RTX_DEDUPE_MAX_US).
     pub retx_deduped: AtomicU64,
     pub send_errors: AtomicU64,
+    pub repair_bytes: AtomicU64,
     pub cap_to_tx_sum_us: AtomicU64,
 }
 
@@ -108,6 +113,8 @@ pub struct IntervalStats {
     pub bytes: u64,
     pub retransmits: u64,
     pub send_errors: u64,
+    /// Repair packets (U_FEC).
+    pub repair_bytes: u64,
     /// Encoder done -> first packet out.
     pub send_queue: StageSummary,
     /// First packet -> last packet of a frame (pacing).
@@ -121,7 +128,7 @@ struct Samplers {
     send_queue: StageSampler,
     tx_pace: StageSampler,
     cap_to_tx: StageSampler,
-    base: [u64; 4],
+    base: [u64; 5],
 }
 
 pub struct Udp {
@@ -135,6 +142,12 @@ pub struct Udp {
     /// The smallest round trip in the viewer's last report (0: none yet).
     rtt_us: AtomicU64,
     audio_seq: AtomicU64,
+    /// The session's viewer is far away (`set_far`): the round trip without queues, 0 = it isn't.
+    far_rtt_us: AtomicU64,
+    /// How many packets get lost, in millionths.
+    loss_ppm: AtomicU64,
+    /// It takes repair packets (CAP_FEC).
+    fec: AtomicBool,
     /// The session's viewer asked for small video packets (T_SMALL_PACKETS).
     small: AtomicBool,
     /// `close`d: the threads end (tests; a real host keeps its socket for the process).
@@ -193,6 +206,9 @@ impl Udp {
             pace_mbps: AtomicU64::new(DEFAULT_PACE_MBPS),
             rtt_us: AtomicU64::new(0),
             audio_seq: AtomicU64::new(0),
+            far_rtt_us: AtomicU64::new(0),
+            loss_ppm: AtomicU64::new(0),
+            fec: AtomicBool::new(false),
             small: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             stats: Stats::default(),
@@ -248,6 +264,8 @@ impl Udp {
             };
         }
         self.small.store(false, Relaxed);
+        self.fec.store(false, Relaxed);
+        self.set_far(0, 0.0);
         self.rtt_us.store(0, Relaxed);
         self.reset_queues();
     }
@@ -258,6 +276,22 @@ impl Udp {
         if self.peer.read().unwrap().token == token {
             self.small.store(on, Relaxed);
         }
+    }
+
+    /// The viewer takes repair packets.
+    pub(crate) fn set_fec(&self, on: bool) {
+        self.fec.store(on, Relaxed);
+    }
+
+    /// The viewer is this round trip away and loses `loss` (0..1) of the packets; 0: it is close, and
+    /// asking again for what was lost is quick.
+    pub(crate) fn set_far(&self, rtt_us: u64, loss: f64) {
+        self.far_rtt_us.store(rtt_us, Relaxed);
+        self.loss_ppm.store((loss * 1e6) as u64, Relaxed);
+    }
+
+    fn sends_repair(&self) -> bool {
+        self.far_rtt_us.load(Relaxed) != 0 && self.fec.load(Relaxed)
     }
 
     pub fn end_session(&self, token: u32) {
@@ -285,6 +319,7 @@ impl Udp {
             self.stats.bytes.load(Relaxed),
             self.stats.retransmits.load(Relaxed),
             self.stats.send_errors.load(Relaxed),
+            self.stats.repair_bytes.load(Relaxed),
         ];
         let d: Vec<u64> = now.iter().zip(s.base.iter()).map(|(a, b)| a.wrapping_sub(*b)).collect();
         s.base = now;
@@ -293,6 +328,7 @@ impl Udp {
             bytes: d[1],
             retransmits: d[2],
             send_errors: d[3],
+            repair_bytes: d[4],
             send_queue: s.send_queue.take(),
             tx_pace: s.tx_pace.take(),
             cap_to_tx: s.cap_to_tx.take(),
@@ -316,14 +352,14 @@ impl Udp {
     }
 
     pub fn set_pace_mbps(&self, mbps: u64) {
-        self.pace_mbps.store(mbps.clamp(20, 2000), Relaxed);
+        self.pace_mbps.store(mbps.clamp(MIN_PACE_MBPS, 2000), Relaxed);
     }
 
     /// How long the video bytes still waiting to be sent take at the current pacing rate. The Mac
     /// encoders hold new captures while it is over [`BACKLOG_HOLD_US`].
     pub fn backlog_us(&self) -> u64 {
         let b = self.backlog.load(Relaxed).max(0) as u64;
-        b * 8 / self.pace_mbps.load(Relaxed).max(20)
+        b * 8 / self.pace_mbps.load(Relaxed).max(MIN_PACE_MBPS)
     }
 
     /// One encoded access unit; `token` is captured by the caller so frames never leak across sessions.
@@ -561,6 +597,8 @@ struct Entry {
     /// Bytes per fragment: MAX_PAYLOAD or SMALL_PAYLOAD.
     unit: usize,
     sent: Cell<usize>,
+    /// When the first went out.
+    sent_us: u64,
     /// When each fragment was last retransmitted (now_us, 0 = never).
     rtx_at: Vec<Cell<u64>>,
 }
@@ -573,6 +611,9 @@ struct Sender {
     order: VecDeque<u32>,
     /// The last sound packets, with their sequence numbers.
     sound: VecDeque<(u32, Vec<u8>)>,
+    /// Repair packets per block beyond what the loss calls for: more while the viewer has to ask for
+    /// packets all the same (they get lost in bunches).
+    extra_rows: f64,
     last_frame_id: u32,
     last_send: Option<Instant>,
     pace_next: Option<Instant>,
@@ -588,6 +629,7 @@ impl Sender {
             history: HashMap::new(),
             order: VecDeque::new(),
             sound: VecDeque::new(),
+            extra_rows: 0.0,
             last_frame_id: 0,
             last_send: None,
             pace_next: None,
@@ -607,6 +649,7 @@ impl Sender {
                     self.history.clear();
                     self.order.clear();
                     self.sound.clear();
+                    self.extra_rows = 0.0;
                     self.last_frame_id = 0;
                     self.last_send = None;
                     self.pace_next = None;
@@ -630,7 +673,7 @@ impl Sender {
                     has_high = false;
                 }
             }
-            self.mbps = self.udp.pace_mbps.load(Relaxed).max(20);
+            self.mbps = self.udp.pace_mbps.load(Relaxed).max(MIN_PACE_MBPS);
             if has_high {
                 self.drain_high();
             }
@@ -696,6 +739,56 @@ impl Sender {
         len
     }
 
+    /// The repair packets of a frame just sent.
+    fn send_repair(&mut self, e: &Entry, to: &Target) {
+        let blocks = uulan_core::fec::blocks(e.count);
+        let loss = self.udp.loss_ppm.load(Relaxed) as f64 / 1e6;
+        let k = e.count.div_ceil(blocks);
+        let rows = uulan_core::fec::rows_for(k, loss, e.flags & VIDEO_F_KEY != 0);
+        let rows = (rows + self.extra_rows.round() as usize).min(k.max(2)).min(uulan_core::fec::MAX_ROWS);
+        // One frame in 250 asked for is fine.
+        self.extra_rows = (self.extra_rows - 0.002).max(0.0);
+        if blocks > u8::MAX as usize || e.data.is_empty() {
+            return;
+        }
+        let flags = e.flags | if e.unit == SMALL_PAYLOAD { VIDEO_F_SMALL } else { 0 };
+        for (i, p) in uulan_core::fec::repair(&e.data, e.unit, rows).iter().enumerate() {
+            let mut w = Writer::with_capacity(32 + p.len());
+            w.udp_header(U_FEC, flags, e.token)
+                .u32(e.frame_id)
+                .u16(i as u16)
+                .u16(e.count as u16)
+                .u64(e.capture_us)
+                .u8(blocks as u8)
+                .u8(rows as u8)
+                .u32(e.data.len() as u32)
+                .bytes(p);
+            self.udp.send_raw(&w.0, to);
+            self.udp.stats.repair_bytes.fetch_add(p.len() as u64, Relaxed);
+            self.charge(w.0.len() + 42, true);
+        }
+    }
+
+    /// After each AUDIO_GROUP sound packets: one to replace any of them.
+    fn send_sound_repair(&mut self, to: &Target, token: u32) {
+        let Some(&(last, _)) = self.sound.back() else { return };
+        if last as usize % AUDIO_GROUP != 0 || self.sound.len() < AUDIO_GROUP {
+            return;
+        }
+        let group = self.sound.range(self.sound.len() - AUDIO_GROUP..);
+        let first = last.wrapping_sub(AUDIO_GROUP as u32 - 1);
+        if group.clone().next().is_some_and(|(s, _)| *s != first) {
+            return;
+        }
+        let mut sum = vec![0u8; group.clone().map(|(_, p)| p.len() - 8).max().unwrap_or(0)];
+        for (_, p) in group {
+            sum.iter_mut().zip(&p[8..]).for_each(|(s, b)| *s ^= b);
+        }
+        let mut w = Writer::with_capacity(16 + sum.len());
+        w.udp_header(U_AUDIO_FEC, 0, token).u32(first).u8(AUDIO_GROUP as u8).bytes(&sum);
+        self.udp.send_raw(&w.0, to);
+    }
+
     fn drain_high(&mut self) {
         let (nacks, audio, audio_nacks) = {
             let mut q = self.udp.q.lock().unwrap();
@@ -717,6 +810,9 @@ impl Sender {
                     self.sound.pop_front();
                 }
                 self.sound.push_back((seq, pkt));
+                if self.udp.sends_repair() {
+                    self.send_sound_repair(&to, cur);
+                }
             }
         }
         let mut retrans = 0u64;
@@ -755,12 +851,25 @@ impl Sender {
                 }
             } else {
                 let pace = idx.len() > 4;
+                // On a far link one that gets lost again costs another round trip: a few go twice.
+                let twice = self.udp.far_rtt_us.load(Relaxed) != 0 && idx.len() <= 8;
+                if twice && e.rtx_at.iter().all(|t| t.get() == 0) {
+                    self.extra_rows = (self.extra_rows + 0.5).min(MAX_EXTRA_ROWS);
+                }
+                let mut again = Vec::new();
                 for i in idx {
                     if (i as usize) < limit && fresh(&e, i as usize, &mut deduped) {
                         let len = self.send_fragment(&e, i as usize, &to);
                         retrans += 1;
                         self.charge(len + 42, pace);
+                        if twice {
+                            again.push(i as usize);
+                        }
                     }
+                }
+                for i in again {
+                    let len = self.send_fragment(&e, i, &to);
+                    self.charge(len + 42, false);
                 }
             }
         }
@@ -796,17 +905,26 @@ impl Sender {
             count,
             unit,
             sent: Cell::new(0),
+            sent_us: tx_start,
             rtx_at: vec![Cell::new(0); count],
         });
         // In the history before packet 0, so mid-frame NACKs for sent fragments are served.
         self.history.insert(e.frame_id, e.clone());
         self.order.push_back(e.frame_id);
-        if self.order.len() > HISTORY {
-            if let Some(old) = self.order.pop_front() {
-                self.history.remove(&old);
+        let far_rtt = self.udp.far_rtt_us.load(Relaxed);
+        // (The viewer asks up to three times.)
+        let keep_us = if far_rtt == 0 { 0 } else { (4 * far_rtt + 200_000).min(2_000_000) };
+        while self.order.len() > HISTORY {
+            let old = self.order[0];
+            let wanted = self.history.get(&old).is_some_and(|o| tx_start.saturating_sub(o.sent_us) < keep_us);
+            if wanted && self.order.len() <= FAR_HISTORY {
+                break;
             }
+            self.order.pop_front();
+            self.history.remove(&old);
         }
-        let paced = count > 16;
+        // A far link's narrowest part may be slow: nothing goes out faster than the rate for it.
+        let paced = count > 16 || far_rtt != 0;
         let mut unsent = total;
         for i in 0..count {
             let len = self.send_fragment(&e, i, &to);
@@ -831,6 +949,9 @@ impl Sender {
         }
         if unsent != 0 {
             self.udp.backlog.fetch_sub(unsent, Relaxed);
+        }
+        if self.udp.sends_repair() {
+            self.send_repair(&e, &to);
         }
         self.last_frame_id = e.frame_id;
         // The viewer then knows the whole frame is sent and NACKs a lost last fragment at once,

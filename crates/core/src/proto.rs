@@ -121,6 +121,19 @@ pub const T_SMALL_PACKETS: u8 = 0x27;
 /// of the password exchange. The Hello follows encrypted, without the password. A host from before it
 /// closes the connection.
 pub const T_SECURE: u8 = 0x2C;
+/// Host -> client, on a far link and only if its Hello had CAP_FEC, after the frame it repairs (`fec`):
+/// u32 frame id, u16 its number, u16 fragments of the frame, u64 capture time, u8 blocks, u8 repair
+/// packets per block, u32 length of the frame, bytes. Flags as U_VIDEO's.
+pub const U_FEC: u8 = 0x1C;
+/// The same for sound, after AUDIO_GROUP packets of it: u32 sequence number of the first, u8 how many,
+/// and all of them (without their UDP header) added up with XOR, shorter ones filled up with 0.
+pub const U_AUDIO_FEC: u8 = 0x1D;
+pub const AUDIO_GROUP: usize = 4;
+/// Hello stream trailer: the viewer takes U_FEC and U_AUDIO_FEC.
+pub const CAP_FEC: u32 = 1 << 15;
+/// A round trip above this is no LAN: asking again for what was lost takes noticeably long, and the
+/// delay says nothing about congestion.
+pub const FAR_RTT_US: u64 = 15_000;
 pub const BYE_REPLACED: u8 = 1;
 pub const BYE_CLOSED_ON_HOST: u8 = 2;
 /// The viewer closes this connection only to make the next one (new settings): its privacy screen
