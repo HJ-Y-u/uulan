@@ -176,6 +176,17 @@ pub fn set_on_stun(f: fn(&[u8])) {
     let _ = ON_STUN.set(f);
 }
 
+/// uulan: is told where each packet of iroh's is about to go, while [`WATCH_SENDS`] is set.
+static ON_SEND: std::sync::OnceLock<fn(SocketAddr)> = std::sync::OnceLock::new();
+
+/// uulan: see [`set_on_send`].
+pub static WATCH_SENDS: AtomicBool = AtomicBool::new(false);
+
+/// uulan: sets it for this process, once.
+pub fn set_on_send(f: fn(SocketAddr)) {
+    let _ = ON_SEND.set(f);
+}
+
 fn is_stun(packet: &[u8]) -> bool {
     packet.len() >= 20 && packet[0] & 0xC0 == 0 && packet[4..8] == [0x21, 0x12, 0xA4, 0x42]
 }
@@ -1160,6 +1171,12 @@ impl UdpSender {
         transmit: &noq_udp::Transmit,
         cx: &mut Context,
     ) -> Poll<io::Result<()>> {
+        // uulan: see `set_on_send`.
+        if WATCH_SENDS.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some(f) = ON_SEND.get() {
+                f(transmit.destination);
+            }
+        }
         let mut this = self.project();
         loop {
             if let Err(err) = this.socket.maybe_rebind() {

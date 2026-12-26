@@ -8,9 +8,12 @@ use crate::names;
 use iroh::dns::DnsResolver;
 use iroh::{Endpoint, Watcher};
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
+use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
@@ -29,8 +32,29 @@ type Id = [u8; 12];
 /// The questions without an answer so far.
 static ASKED: Mutex<Vec<(Id, oneshot::Sender<SocketAddr>)>> = Mutex::new(Vec::new());
 
+/// Whether this network gives a computer another port for each place it sends to. None: not known yet.
+static CHANGE: Mutex<Option<bool>> = Mutex::new(None);
+static KEEPING: AtomicBool = AtomicBool::new(false);
+
+/// See `CHANGE`; waits a moment for it.
+pub async fn ports_change() -> bool {
+    for _ in 0..80 {
+        let known = *CHANGE.lock().unwrap();
+        if known.is_some() || !KEEPING.load(Relaxed) {
+            return known.unwrap_or(false);
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
 /// Tells `ep` its address on the internet, and when that changes, until it is closed.
-pub async fn keep(ep: Endpoint) {
+pub fn keep(ep: Endpoint) -> impl Future<Output = ()> {
+    KEEPING.store(true, Relaxed);
+    keep_at(ep)
+}
+
+async fn keep_at(ep: Endpoint) {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| netwatch::set_on_stun(answered));
     let mut known = BTreeSet::new();
@@ -53,7 +77,10 @@ pub async fn keep(ep: Endpoint) {
         wait = if quickest.is_some() { AGAIN } else { (wait * 2).min(AGAIN) };
         tokio::select! {
             _ = sleep(wait) => {}
-            _ = moved(&ep, &known) => quickest = None,
+            _ = moved(&ep, &known) => {
+                quickest = None;
+                *CHANGE.lock().unwrap() = None;
+            }
             _ = ep.closed() => return,
         }
     }
@@ -81,7 +108,7 @@ async fn ask(ep: &Endpoint, known: &mut BTreeSet<SocketAddr>, servers: &[(&'stat
         let (from, names) = (from.clone(), names.clone());
         all.spawn(async move { Some((s, one(&from, &names, s).await?)) });
     }
-    let (mut first, mut now) = (None, BTreeSet::new());
+    let (mut first, mut now) = (None, BTreeSet::<SocketAddr>::new());
     loop {
         let next = match first {
             None => all.join_next().await,
@@ -89,6 +116,9 @@ async fn ask(ep: &Endpoint, known: &mut BTreeSet<SocketAddr>, servers: &[(&'stat
         };
         let Some(answer) = next else { break };
         let Ok(Some((s, addr))) = answer else { continue };
+        if first.is_some() {
+            *CHANGE.lock().unwrap() = Some(now.iter().any(|a| a.ip() == addr.ip() && a.port() != addr.port()));
+        }
         first = first.or(Some(s));
         // (Told at once: someone may be waiting to connect.)
         if now.insert(addr) && known.insert(addr) {
@@ -115,13 +145,46 @@ async fn one(from: &Arc<netwatch::UdpSocket>, names: &DnsResolver, (host, port):
             asked.retain(|(_, tx)| !tx.is_closed());
             asked.push((id, tx));
         }
-        let question = [&[0, 1, 0, 0], &COOKIE[..], &id].concat();
-        let _ = from.send_to(&question, (ip, port).into()).await;
+        let _ = from.send_to(&question(&id), (ip, port).into()).await;
         if let Ok(Ok(addr)) = timeout(Duration::from_millis(500), rx).await {
             return Some(addr).filter(public);
         }
     }
     None
+}
+
+fn question(id: &Id) -> Vec<u8> {
+    [&[0, 1, 0, 0], &COOKIE[..], id].concat()
+}
+
+/// Where those are that have an address.
+pub async fn servers(ep: &Endpoint) -> Vec<SocketAddr> {
+    let Ok(names) = ep.dns_resolver() else { return Vec::new() };
+    let mut all = JoinSet::new();
+    for (host, port) in SERVERS {
+        let names = names.clone();
+        all.spawn(async move { Some(SocketAddr::new(names.lookup_ipv4(host, OTHERS).await.ok()?.next()?, port)) });
+    }
+    all.join_all().await.into_iter().flatten().filter(public).collect()
+}
+
+/// What `server` says that `s`, a socket of one's own, is seen as.
+pub async fn asked_from(s: &UdpSocket, server: SocketAddr) -> Option<SocketAddr> {
+    let mut id = Id::default();
+    getrandom::fill(&mut id).ok()?;
+    s.send_to(&question(&id), server).await.ok()?;
+    let answer = async {
+        let mut b = [0; 512];
+        loop {
+            let (n, _) = s.recv_from(&mut b).await.ok()?;
+            if let Some((q, addr)) = read(&b[..n]) {
+                if q == id {
+                    return Some(addr).filter(public);
+                }
+            }
+        }
+    };
+    timeout(Duration::from_millis(300), answer).await.ok()?
 }
 
 /// A STUN message came in. (Only who got the question knows its number.)

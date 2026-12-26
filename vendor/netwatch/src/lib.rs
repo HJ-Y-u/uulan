@@ -10,5 +10,6 @@ mod udp;
 pub use self::ip_family::IpFamily;
 #[cfg(not(wasm_browser))]
 pub use self::udp::{
-    set_default_bind_options, set_on_stun, socket_on, BindOptions, SocketRef, UdpSender, UdpSocket,
+    set_default_bind_options, set_on_send, set_on_stun, socket_on, BindOptions, SocketRef, UdpSender, UdpSocket,
+    WATCH_SENDS,
 };

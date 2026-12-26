@@ -2,8 +2,10 @@
 //! take over the routes: these send each packet on by where it goes, so the other computer would see
 //! another address than the one iroh found out, and the way through the routers would never open.
 
-use netwatch::{BindOptions, IpFamily, SocketRef};
+use netwatch::{BindOptions, IpFamily};
+use socket2::SockRef;
 use std::io;
+use std::net::{Ipv4Addr, UdpSocket};
 use std::sync::Once;
 
 /// Every UDP socket iroh opens from now on (each time anew: the card may have changed).
@@ -11,10 +13,20 @@ pub fn use_it() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         netwatch::set_default_bind_options(BindOptions::new().configure_socket(|s, family| match index() {
-            Some(card) => bind(&s, family, card),
+            Some(card) => bind(&SockRef::from(&s), family, card),
             None => Ok(()),
         }));
     });
+}
+
+/// An IPv4 socket of one's own there.
+pub fn socket() -> io::Result<UdpSocket> {
+    let s = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    s.set_nonblocking(true)?;
+    if let Some(card) = index() {
+        bind(&SockRef::from(&s), IpFamily::V4, card)?;
+    }
+    Ok(s)
 }
 
 /// (`NETWORK` says which.)
@@ -35,8 +47,8 @@ fn index() -> Option<u32> {
 }
 
 #[cfg(target_vendor = "apple")]
-fn bind(s: &SocketRef<'_>, family: IpFamily, card: u32) -> io::Result<()> {
-    let (s, card) = (socket2::SockRef::from(s), std::num::NonZeroU32::new(card));
+fn bind(s: &SockRef<'_>, family: IpFamily, card: u32) -> io::Result<()> {
+    let card = std::num::NonZeroU32::new(card);
     match family {
         IpFamily::V4 => s.bind_device_by_index_v4(card),
         IpFamily::V6 => s.bind_device_by_index_v6(card),
@@ -44,15 +56,15 @@ fn bind(s: &SocketRef<'_>, family: IpFamily, card: u32) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn bind(s: &SocketRef<'_>, family: IpFamily, card: u32) -> io::Result<()> {
-    use std::os::windows::io::{AsRawSocket, AsSocket};
+fn bind(s: &SockRef<'_>, family: IpFamily, card: u32) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
     use windows::Win32::Networking::WinSock::{setsockopt, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, IP_UNICAST_IF, SOCKET};
     // (Only the IPv4 one is in network byte order.)
     let (level, name, card) = match family {
         IpFamily::V4 => (IPPROTO_IP.0, IP_UNICAST_IF, card.to_be()),
         IpFamily::V6 => (IPPROTO_IPV6.0, IPV6_UNICAST_IF, card),
     };
-    let raw = SOCKET(s.as_socket().as_raw_socket() as usize);
+    let raw = SOCKET(s.as_raw_socket() as usize);
     match unsafe { setsockopt(raw, level, name, Some(&card.to_ne_bytes())) } {
         0 => Ok(()),
         _ => Err(io::Error::last_os_error()),
@@ -65,8 +77,8 @@ fn bind(s: &SocketRef<'_>, family: IpFamily, card: u32) -> io::Result<()> {
 pub static NETWORK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(target_os = "android")]
-fn bind(s: &SocketRef<'_>, _: IpFamily, _: u32) -> io::Result<()> {
-    use std::os::fd::{AsFd, AsRawFd};
+fn bind(s: &SockRef<'_>, _: IpFamily, _: u32) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
     #[link(name = "android")]
     unsafe extern "C" {
         fn android_setsocknetwork(network: u64, fd: std::ffi::c_int) -> std::ffi::c_int;
@@ -74,12 +86,12 @@ fn bind(s: &SocketRef<'_>, _: IpFamily, _: u32) -> io::Result<()> {
     let network = NETWORK.load(std::sync::atomic::Ordering::Relaxed);
     if network != 0 {
         // (Refused by a VPN that lets nothing past it: then through it.)
-        unsafe { android_setsocknetwork(network, s.as_fd().as_raw_fd()) };
+        unsafe { android_setsocknetwork(network, s.as_raw_fd()) };
     }
     Ok(())
 }
 
 #[cfg(not(any(target_vendor = "apple", windows, target_os = "android")))]
-fn bind(_: &SocketRef<'_>, _: IpFamily, _: u32) -> io::Result<()> {
+fn bind(_: &SockRef<'_>, _: IpFamily, _: u32) -> io::Result<()> {
     Ok(())
 }
