@@ -30,7 +30,15 @@ fn only_digits(typed: &str) -> Option<Vec<u8>> {
     digits.collect::<Option<Vec<u8>>>().filter(|d| !d.is_empty())
 }
 
+/// Where the web viewer is for everybody (tools/package-web.sh): it finds computers by their code.
+pub const PAGE: &str = "https://jizizr.github.io/uulan/";
+
 impl Code {
+    /// Opens the page for this computer. (What comes after the # isn't sent to the website.)
+    pub fn link(&self) -> String {
+        format!("{PAGE}#{}", self.address())
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub fn random() -> Code {
         // (90 billion of them.)
@@ -109,6 +117,13 @@ mod tests {
         let own = Code { server: "https://relay.example.com:8443".into(), ..c.clone() };
         assert_eq!(own.to_string(), format!("{c}@relay.example.com:8443"));
         assert_eq!(Code::parse(&own.address()), Some(own.clone()));
+        // The page takes the rest of its address for a code (parseCode in crates/web/page/far.js).
+        for c in [&c, &own] {
+            let link = c.link();
+            let (page, typed) = link.split_once('#').unwrap();
+            assert_eq!((page, Code::parse(typed).as_ref()), (PAGE, Some(c)));
+            assert!(typed.bytes().all(|b| b.is_ascii_alphanumeric() || b"@.:-".contains(&b)), "{typed}");
+        }
         // The same computer, wherever it is met. Another one otherwise.
         assert_eq!(own.key(), c.key());
         assert_ne!(Code::random().key(), c.key());

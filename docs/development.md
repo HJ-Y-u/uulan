@@ -62,6 +62,15 @@ GPUI 编译着色器要用其中的 fxc.exe）。打安装包还要 [NSIS 3](htt
 只要程序本身的话 `cargo build --release -p uulan`，产出 `target\release\uulan.exe`。
 安装包的图标 `installer/uulan.ico` 由 `installer/make-ico.py` 从 Mac 版图标生成。
 
+### 网页（网站版）
+
+```bash
+tools/package-web.sh          # 要 rustup target add wasm32-unknown-unknown
+```
+
+产出 `dist/web/`：可以放到任何 HTTPS 网站上的网页控制端，只能按设备码从外网直连，见
+[crates/web/README.md](../crates/web/README.md)。网址写在 `crates/core/src/code.rs` 的 `PAGE`，「本机」页的二维码用它。
+
 ### Android 和 iOS
 
 手机端是控制端，界面分别用 Kotlin（Jetpack Compose）和 SwiftUI 写，连接、协议和文件传输用和桌面端同一份 Rust 代码
