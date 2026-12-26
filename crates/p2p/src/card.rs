@@ -17,8 +17,15 @@ pub fn use_it() {
     });
 }
 
+/// (`NETWORK` says which.)
+#[cfg(target_os = "android")]
+fn index() -> Option<u32> {
+    Some(0)
+}
+
 /// The card that leads to the internet. None: only something virtual does (a VPN), so as the system
 /// decides.
+#[cfg(not(target_os = "android"))]
 fn index() -> Option<u32> {
     let real = |i: &netdev::Interface| i.is_up() && i.is_physical() && i.gateway.is_some() && !i.ipv4.is_empty();
     if let Some(i) = netdev::get_default_interface().ok().filter(real) {
@@ -52,7 +59,27 @@ fn bind(s: &SocketRef<'_>, family: IpFamily, card: u32) -> io::Result<()> {
     }
 }
 
-#[cfg(not(any(target_vendor = "apple", windows)))]
+/// Android's own number for the network to use (`Network.getNetworkHandle`), told by the app; 0: as
+/// the system decides.
+#[cfg(target_os = "android")]
+pub static NETWORK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(target_os = "android")]
+fn bind(s: &SocketRef<'_>, _: IpFamily, _: u32) -> io::Result<()> {
+    use std::os::fd::{AsFd, AsRawFd};
+    #[link(name = "android")]
+    unsafe extern "C" {
+        fn android_setsocknetwork(network: u64, fd: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    let network = NETWORK.load(std::sync::atomic::Ordering::Relaxed);
+    if network != 0 {
+        // (Refused by a VPN that lets nothing past it: then through it.)
+        unsafe { android_setsocknetwork(network, s.as_fd().as_raw_fd()) };
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_vendor = "apple", windows, target_os = "android")))]
 fn bind(_: &SocketRef<'_>, _: IpFamily, _: u32) -> io::Result<()> {
     Ok(())
 }

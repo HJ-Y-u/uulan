@@ -9312,6 +9312,7 @@ dependencies = [
  "serde",
  "serde_json",
  "uulan-core",
+ "uulan-p2p",
 ]
 
 [[package]]

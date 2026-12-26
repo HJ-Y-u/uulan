@@ -288,6 +288,8 @@ data class SavedHost(
     val displayId: Int = 0,
     val lastUsed: Long = 0L,
     val os: Int? = null,
+    /** What the computer is known by, wherever it is; "": not known yet. */
+    val id: String = "",
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("addr", addr)
@@ -297,6 +299,7 @@ data class SavedHost(
         put("display_id", displayId)
         put("last_used", lastUsed)
         if (os != null) put("os", os) else put("os", JSONObject.NULL)
+        put("id", id)
     }
 
     companion object {
@@ -310,6 +313,7 @@ data class SavedHost(
             displayId = obj.optInt("display_id", 0),
             lastUsed = obj.optLong("last_used", 0L),
             os = if (obj.isNull("os")) null else obj.optInt("os"),
+            id = obj.optString("id"),
         )
     }
 }
@@ -330,6 +334,19 @@ data class UiConfig(
         }
     }
 }
+
+/** The one of these that [host] is: by its id, else by its address, if that isn't another's now. */
+fun List<SavedHost>.savedAs(host: DiscoveredHost): SavedHost? =
+    firstOrNull { it.id.isNotEmpty() && it.id == host.id && it.port == host.port }
+        ?: firstOrNull {
+            it.addr == host.addr && it.port == host.port && (it.id.isEmpty() || host.id.isEmpty() || it.id == host.id)
+        }
+
+/** These with [host] first, in place of what was kept of it, there or elsewhere. */
+fun List<SavedHost>.remembering(host: SavedHost): List<SavedHost> =
+    listOf(host) + filterNot {
+        it.port == host.port && (it.addr == host.addr || (it.id.isNotEmpty() && it.id == host.id))
+    }.take(19)
 
 data class AppConfig(
     val settings: StreamSettings = StreamSettings(),
@@ -411,6 +428,8 @@ data class DiscoveredHost(
     val displays: List<DisplayInfo> = emptyList(),
     /** 能不能给它当副屏："yes"、"no"（还差虚拟显示器）、"old"（那边的 uulan 太旧）。 */
     val secondScreen: String = "",
+    /** SavedHost.id */
+    val id: String = "",
 ) {
     val osLabel: String get() = if (os == 1) "Windows" else "macOS"
 
@@ -437,6 +456,7 @@ data class DiscoveredHost(
                             macVia = obj.optString("mac_via", ""),
                             displays = DisplayInfo.listFromJson(obj.optJSONArray("displays")),
                             secondScreen = obj.optString("second_screen", ""),
+                            id = obj.optString("id", ""),
                         ),
                     )
                 }
@@ -466,7 +486,11 @@ data class SessionInfo(
     val displays: List<DisplayInfo>,
     val hostName: String,
     val hostOs: Int,
+    /** What files are to be asked for at: not the computer's own address with 外网直连. */
     val peerIp: String,
+    val peerPort: Int = 0,
+    /** SavedHost.id */
+    val hostId: String = "",
     /** What the host can do (UulanNative.CAP_*); the shared Rust code fills it in for older hosts. */
     val caps: Int = 0,
 ) {
@@ -503,6 +527,8 @@ data class SessionInfo(
                 hostName = obj.optString("host_name", ""),
                 hostOs = obj.optInt("host_os", 0),
                 peerIp = obj.optString("peer_ip", ""),
+                peerPort = obj.optInt("peer_port", 0),
+                hostId = obj.optString("host_id", ""),
                 caps = obj.optLong("caps", 0L).toInt(),
             )
         }

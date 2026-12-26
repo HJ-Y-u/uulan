@@ -76,7 +76,7 @@ fun AboutTab(
                     )
                     BasicComponent(
                         title = "定位与特性",
-                        summary = "纯局域网直连、无中转服务器、硬件低延迟编解码与本地零延迟光标叠加",
+                        summary = "局域网和外网都直连、不经过中转服务器、硬件低延迟编解码与本地零延迟光标叠加",
                     )
                     BasicComponent(
                         title = "文件保存位置",

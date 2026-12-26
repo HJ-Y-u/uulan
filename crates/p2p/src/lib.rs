@@ -352,8 +352,9 @@ impl Door {
                 inside_now.fetch_add(1, Relaxed);
                 let (e, inside, count) = (e.clone(), inside.clone(), inside_now.clone());
                 tokio::spawn(async move {
+                    let from = i.remote_addr();
                     if let Err(why) = let_in(&e, i, &inside).await {
-                        inside.log(&format!("p2p: {why:#}"));
+                        inside.log(&format!("p2p: {from:?}: {why:#}"));
                     }
                     count.fetch_sub(1, Relaxed);
                 });
@@ -380,7 +381,12 @@ impl Drop for Door {
 }
 
 async fn let_in(ep: &Endpoint, i: Incoming, inside: &Arc<dyn Inside>) -> Result<()> {
-    let files = i.decrypt().and_then(|d| d.alpns()).is_some_and(|mut a| a.any(|a| a.is_ok_and(|a| a == FILES)));
+    // (What iroh's servers answer too late looks like someone new.)
+    let Some(first) = i.decrypt() else {
+        i.ignore();
+        return Ok(());
+    };
+    let files = first.alpns().is_some_and(|mut a| a.any(|a| a.is_ok_and(|a| a == FILES)));
     let alpn = if files { FILES } else { SESSION };
     let config = ep.create_server_config_builder(vec![alpn.to_vec()]).set_transport_config(transport(alpn)).build();
     let c = tokio::time::timeout(FIND, i.accept_with(Arc::new(config))?).await.context("no handshake")??;
@@ -453,11 +459,11 @@ impl Way {
         Way::to(to, viewer(Meet::new(server)?))
     }
 
-    fn to(to: EndpointAddr, from: impl Future<Output = Result<Endpoint>>) -> Result<Way> {
+    fn to(to: EndpointAddr, from: impl Future<Output = Result<Own>>) -> Result<Way> {
         let t0 = Instant::now();
         let (end, ended) = oneshot::channel::<()>();
         runtime().block_on(async {
-            let ep = from.await?;
+            let Own { ep, used } = from.await?;
             let c = tokio::time::timeout(FIND, ep.connect(to.clone(), SESSION)).await.context(NoWay::NotThere)?.context(NoWay::NotThere)?;
             let Some(there) = until_straight(&c, FIND.saturating_sub(t0.elapsed())).await else {
                 c.close(1u32.into(), b"no straight way");
@@ -477,6 +483,7 @@ impl Way {
                 // (The session's last words are on their way.)
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 c.close(0u32.into(), b"");
+                drop(used);
             });
             Ok(way)
         })
@@ -488,16 +495,74 @@ impl Way {
     }
 }
 
-/// This program's own endpoint for looking for computers there, kept from the first time on.
-async fn viewer(meet: Meet) -> Result<Endpoint> {
-    static ALL: tokio::sync::Mutex<Vec<(Meet, Endpoint)>> = tokio::sync::Mutex::const_new(Vec::new());
-    let mut all = ALL.lock().await;
-    if let Some((_, ep)) = all.iter().find(|(m, _)| *m == meet) {
-        return Ok(ep.clone());
+/// An endpoint of a viewer.
+#[derive(Clone)]
+struct Own {
+    ep: Endpoint,
+    /// Held by whoever uses it.
+    used: Arc<()>,
+}
+
+impl Own {
+    async fn new(meet: &Meet, ways: Straight) -> Result<Own> {
+        Ok(Own { ep: endpoint(SecretKey::generate(), meet, ways, false).await?, used: Arc::default() })
     }
-    let ep = endpoint(SecretKey::generate(), &meet, Straight::wanted(), false).await?;
-    all.push((meet, ep.clone()));
-    Ok(ep)
+}
+
+/// This program's own, for looking for computers there: kept from the first time on.
+static OWN: tokio::sync::Mutex<Vec<(Meet, Own)>> = tokio::sync::Mutex::const_new(Vec::new());
+
+async fn viewer(meet: Meet) -> Result<Own> {
+    let mut all = OWN.lock().await;
+    if let Some((_, own)) = all.iter().find(|(m, _)| *m == meet) {
+        return Ok(own.clone());
+    }
+    let own = Own::new(&meet, Straight::wanted()).await?;
+    all.push((meet.clone(), own.clone()));
+    if cfg!(target_os = "android") {
+        tokio::spawn(put_away(meet));
+    }
+    Ok(own)
+}
+
+/// Closes it once it wasn't used for a minute or two: it talks to its server all the time, which
+/// costs a phone's battery.
+async fn put_away(meet: Meet) {
+    let mut idle = false;
+    loop {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let mut all = OWN.lock().await;
+        let Some(i) = all.iter().position(|(m, _)| *m == meet) else { return };
+        let was = std::mem::replace(&mut idle, Arc::strong_count(&all[i].1.used) == 1);
+        if was && idle {
+            let (_, own) = all.remove(i);
+            drop(all);
+            return own.ep.close().await;
+        }
+    }
+}
+
+/// Once, before anything else here: `vm` is the JavaVM, `context` a global reference to the app's
+/// Context, never let go of.
+///
+/// # Safety
+/// Both have to be what they are said to be.
+#[cfg(target_os = "android")]
+pub unsafe fn on_android(vm: *mut std::ffi::c_void, context: *mut std::ffi::c_void) {
+    unsafe { iroh::dns::install_android_jni_context(vm, context) };
+}
+
+/// The phone is on another network. `network`: its number (`Network.getNetworkHandle`) where it isn't
+/// the one that the system would choose, because of a VPN; else 0.
+#[cfg(target_os = "android")]
+pub fn network_changed(network: u64) {
+    card::NETWORK.store(network, Relaxed);
+    runtime().spawn(async {
+        let all: Vec<_> = OWN.lock().await.iter().map(|(_, own)| own.ep.clone()).collect();
+        for ep in all {
+            ep.network_change().await;
+        }
+    });
 }
 
 /// The first is the session's control connection, the others are for files.
@@ -587,7 +652,7 @@ mod tests {
         std::thread::sleep(Duration::from_secs(4));
         assert!(door.address().1.starts_with("https://"));
         let t0 = Instant::now();
-        let way = Way::to(door.ep.addr(), endpoint(SecretKey::generate(), &Meet::Public, Straight::None, false));
+        let way = Way::to(door.ep.addr(), Own::new(&Meet::Public, Straight::None));
         let why = way.err().unwrap();
         println!("viewer: {why:#} after {:.1?}", t0.elapsed());
         assert_eq!(why.downcast_ref(), Some(&NoWay::NotStraight));
@@ -658,7 +723,7 @@ mod tests {
         let door = Door::with([7; 32], host.clone(), Meet::Nowhere, Straight::Any).unwrap();
         let to = door.ep.addr();
         assert_eq!(door.address().0, id_of([7; 32]));
-        let way = Way::to(to, endpoint(SecretKey::generate(), &Meet::Nowhere, Straight::Any, false)).unwrap();
+        let way = Way::to(to, Own::new(&Meet::Nowhere, Straight::Any)).unwrap();
         let mut b = [0u8; 2048];
 
         // The control connection, and one for files: the host knows whose they are.

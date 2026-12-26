@@ -19,3 +19,5 @@ uulan-core = { path = "../core" }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
+uulan-core = { path = "../core", features = ["p2p"] }
+uulan-p2p = { path = "../p2p" }

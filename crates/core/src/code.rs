@@ -1,6 +1,6 @@
 //! 设备码: by what a computer is found from anywhere (外网直连) without having met it before. Twelve
 //! digits, the last one a check, and the server where it is met if that isn't iroh's:
-//! `482 915 073 618`, `482 915 073 618@relay.example.com`.
+//! `482 915 073 613`, `482 915 073 613@relay.example.com`.
 //!
 //! The digits are all there is to it: both ends make the computer's iroh key from them, so there is
 //! nowhere to register them and nothing to look up. Who knows them can reach the computer, or stand in
