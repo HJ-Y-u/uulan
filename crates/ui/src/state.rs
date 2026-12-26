@@ -5,6 +5,7 @@ use crate::update::InstallStage;
 use crate::{HostBackend, Launch, Permission, PermissionWarning, Platform};
 use futures::{channel::mpsc, StreamExt};
 use gpui_kit::*;
+use uulan_core::code::Code;
 use uulan_core::update::Update;
 use uulan_core::config::{new_password, unix_now, Config, SavedHost};
 use uulan_core::discovery::{self, Found};
@@ -267,6 +268,8 @@ struct LoopCheck {
     peer: Option<std::net::Ipv4Addr>,
     peer_name: Option<String>,
     same_name: bool,
+    /// `target` is this computer's own code.
+    same_code: bool,
     /// It is this computer's second screen instead.
     peer_is_screen: bool,
 }
@@ -275,16 +278,20 @@ impl LoopCheck {
     /// Why not to connect to `addr` (resolving a name may take a moment: the session thread).
     fn refuse(&self, addr: &str, port: u16) -> Option<String> {
         use std::net::{IpAddr, ToSocketAddrs};
-        let ips: Vec<std::net::Ipv4Addr> = (addr, port)
-            .to_socket_addrs()
-            .map(|a| {
-                a.filter_map(|s| match s.ip() {
-                    IpAddr::V4(v) => Some(v),
-                    IpAddr::V6(_) => None,
-                })
-                .collect()
+        if self.same_code {
+            return Some("这是这台电脑自己的设备码。请输入另一台电脑的".into());
+        }
+        let by_code = Code::parse(addr).is_some();
+        let ips: Vec<std::net::Ipv4Addr> = (!by_code)
+            .then(|| (addr, port).to_socket_addrs().ok())
+            .flatten()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| match s.ip() {
+                IpAddr::V4(v) => Some(v),
+                IpAddr::V6(_) => None,
             })
-            .unwrap_or_default();
+            .collect();
         if let Some(ip) = ips.iter().find(|ip| discovery::is_this_computer(**ip)) {
             return Some(format!(
                 "{ip} 是这台电脑自己的地址：连自己会让画面一层套一层地无限嵌套。请连接另一台电脑；\
@@ -304,11 +311,14 @@ impl LoopCheck {
     }
 }
 
-/// "addr" or "addr:port" -> (addr, port).
+/// "addr" or "addr:port" -> (addr, port); 设备码 is an address too (its port doesn't matter).
 pub fn parse_target(s: &str) -> Option<(String, u16)> {
     let s = s.trim();
     if s.is_empty() {
         return None;
+    }
+    if let Some(code) = Code::parse(s) {
+        return Some((code.address(), DEFAULT_PORT));
     }
     if let Some((h, p)) = s.rsplit_once(':') {
         if !h.contains(':') {
@@ -321,6 +331,9 @@ pub fn parse_target(s: &str) -> Option<(String, u16)> {
 }
 
 pub fn target_string(addr: &str, port: u16) -> String {
+    if let Some(code) = Code::parse(addr) {
+        return code.to_string();
+    }
     if port == DEFAULT_PORT {
         addr.to_string()
     } else {
@@ -344,7 +357,11 @@ impl AppState {
 
     pub fn new(platform: Platform, cx: &mut Context<Self>) -> Self {
         let (tx, rx_task) = Self::message_pump(cx);
-        let cfg = Config::load();
+        let mut cfg = Config::load();
+        if platform.host.is_some() && cfg.host.code().is_none() {
+            cfg.host.p2p_code = Code::random().address();
+            cfg.save();
+        }
         let scanner = Scanner::spawn(DEFAULT_PORT, tx.clone());
         *scanner.saved.lock().unwrap() = cfg.hosts.iter().map(|h| (h.addr.clone(), h.port)).collect();
         crate::update::spawn(crate::view::app_version(), tx.clone());
@@ -750,9 +767,13 @@ impl AppState {
     /// Connect button. `replaces`: the saved device the form was filled from (address, port).
     pub fn connect(&mut self, target: &str, password: &str, replaces: Option<(String, u16)>, cx: &mut Context<Self>) {
         let Some((addr, port)) = parse_target(target) else {
-            self.set_message(true, "请输入被控端的 IP 地址，或在上方选择设备");
+            self.set_message(true, "请输入被控端的 IP 地址或设备码，或在上方选择设备");
             return;
         };
+        if Code::mistyped(target) {
+            self.set_message(true, "设备码不对，请检查有没有输错");
+            return;
+        }
         if self.session_for(&addr, port).is_some() {
             return;
         }
@@ -922,6 +943,7 @@ impl AppState {
     /// What tells a connection that would loop back: the computer controlling this one right now
     /// (its address, and its name when known) and whether `target` is known to be it by name.
     fn loop_check(&self, target: &str) -> LoopCheck {
+        let same_code = Code::parse(target).is_some_and(|c| self.cfg.host.code().is_some_and(|own| own.same(&c)));
         let peer = self.host_peer.as_ref().and_then(|p| p.text.split(" · ").next()).and_then(|s| s.trim().parse().ok());
         let name_of = |ip: std::net::Ipv4Addr| {
             self.found
@@ -939,7 +961,7 @@ impl AppState {
             .and_then(name_of)
             .or_else(|| self.cfg.hosts.iter().find(|h| h.addr == target).map(|h| h.name.clone()));
         let same_name = peer_name.is_some() && target_name == peer_name;
-        LoopCheck { peer, peer_name, same_name, peer_is_screen: self.second_screen().is_some() }
+        LoopCheck { peer, peer_name, same_name, same_code, peer_is_screen: self.second_screen().is_some() }
     }
 
     /// The session to this device, if one runs.
@@ -1172,8 +1194,8 @@ impl AppState {
 
     /// 允许网页控制 and 允许从外网直连 as the switches say.
     fn apply_host_extras(&mut self) {
-        let at = self.cfg.host.found_at().filter(|_| self.host_on);
-        self.host_p2p_error = self.host().and_then(|h| h.set_p2p(at).err());
+        let code = self.cfg.host.found_by().filter(|_| self.host_on);
+        self.host_p2p_error = self.host().and_then(|h| h.set_p2p(code.as_ref()).err());
         let on = self.cfg.host.web && self.host_on;
         let r = self.host().map_or(Ok(None), |h| h.set_web(on));
         (self.host_web, self.host_web_error) = match r {
@@ -1192,6 +1214,14 @@ impl AppState {
 
     pub fn set_host_p2p(&mut self, on: bool, cx: &mut Context<Self>) {
         self.cfg.host.p2p = on;
+        self.cfg.save();
+        self.apply_host_extras();
+        cx.notify();
+    }
+
+    /// The old one leads nowhere from then on.
+    pub fn new_code(&mut self, cx: &mut Context<Self>) {
+        self.cfg.host.p2p_code = Code::random().address();
         self.cfg.save();
         self.apply_host_extras();
         cx.notify();
@@ -1251,7 +1281,8 @@ impl AppState {
             Some(a) => format!("{a}:{port}"),
             None => "（无网络）".into(),
         };
-        format!("uulan {}  地址 {}  密码 {}", self.platform.device_name, addr, self.cfg.host.password)
+        let code = self.cfg.host.found_by().map(|c| format!("  设备码 {c}")).unwrap_or_default();
+        format!("uulan {}  地址 {}{code}  密码 {}", self.platform.device_name, addr, self.cfg.host.password)
     }
 }
 
@@ -1261,10 +1292,13 @@ mod tests {
 
     #[test]
     fn refuses_connections_that_loop_back() {
-        let none = LoopCheck { peer: None, peer_name: None, same_name: false, peer_is_screen: false };
+        let none = LoopCheck { peer: None, peer_name: None, same_name: false, same_code: false, peer_is_screen: false };
         assert!(none.refuse("127.0.0.1", 47800).unwrap().contains("自己的地址"));
         assert!(none.refuse("localhost", 47800).is_some());
         assert!(none.refuse("203.0.113.9", 47800).is_none());
+        assert!(LoopCheck { same_code: true, ..none }.refuse("100000000008", 47800).is_some());
+        let none = LoopCheck { peer: None, peer_name: None, same_name: false, same_code: false, peer_is_screen: false };
+        assert!(none.refuse("100000000008", 47800).is_none());
         let controlled = LoopCheck { peer: Some("203.0.113.9".parse().unwrap()), peer_name: Some("MacMini".into()), ..none };
         assert!(controlled.refuse("203.0.113.9", 47800).unwrap().contains("「MacMini」正在控制这台电脑"));
         assert!(controlled.refuse("203.0.113.10", 47800).is_none());

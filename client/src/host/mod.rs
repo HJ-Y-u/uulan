@@ -43,8 +43,8 @@ pub struct HostOptions {
     pub max_kbps: u32,
     /// `run`: with the web viewer's page.
     pub web: bool,
-    /// `run`: also to viewers from other networks, who find this computer there (`HostConfig::found_at`).
-    pub p2p: Option<String>,
+    /// `run`: also to viewers from other networks, who find this computer by it (`HostConfig::found_by`).
+    pub p2p: Option<uulan_core::code::Code>,
 }
 
 impl Default for HostOptions {
@@ -129,7 +129,7 @@ impl Server {
     pub fn set_enabled(&self, on: bool) {
         if !on {
             self.web.off();
-            let _ = self.core.set_p2p(None, std::path::Path::new(""));
+            let _ = self.core.set_p2p(None);
         }
         self.core.set_enabled(on);
     }
@@ -139,10 +139,10 @@ impl Server {
         self.web.set(&self.core, on, dir)
     }
 
-    /// The door for viewers from other networks (`set_p2p` again once the host is on). `at`:
-    /// `HostConfig::found_at`; `dir`: where its key is kept.
-    pub fn set_p2p(&self, at: Option<&str>, dir: &std::path::Path) -> Result<()> {
-        self.core.set_p2p(at, dir)
+    /// The door for viewers from other networks (`set_p2p` again once the host is on). `code`:
+    /// `HostConfig::found_by`.
+    pub fn set_p2p(&self, code: Option<&uulan_core::code::Code>) -> Result<()> {
+        self.core.set_p2p(code)
     }
 
     /// Takes new connections or not (refused ones are told `why_off`); the current session, if
@@ -447,7 +447,7 @@ pub fn run(opts: HostOptions) -> Result<()> {
     if let Some(p) = server.set_web(web, &dir)? {
         eprintln!("web viewer: https://<this computer's address>:{p}/");
     }
-    server.set_p2p(p2p.as_deref(), &dir)?;
+    server.set_p2p(p2p.as_ref())?;
     loop {
         std::thread::park();
     }

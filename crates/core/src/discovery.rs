@@ -1,5 +1,6 @@
 //! Finds uulan hosts on the LAN by UDP broadcast (port = control port + 2).
 
+use crate::code::Code;
 use crate::proto::*;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::time::{Duration, Instant};
@@ -276,6 +277,9 @@ fn request() -> Vec<u8> {
 /// Asks one host directly (unicast) for its name and displays.
 pub fn probe(host: &str, port: u16, wait: Duration) -> Option<Found> {
     use std::net::ToSocketAddrs;
+    if Code::parse(host).is_some() {
+        return None;
+    }
     let ip = match (host, port + 2).to_socket_addrs().ok()?.find(|a| a.is_ipv4())? {
         SocketAddr::V4(a) => *a.ip(),
         _ => return None,
@@ -331,6 +335,9 @@ pub fn discover_with_hosts(port: u16, saved_hosts: &[(&str, u16)], wait: Duratio
 /// The IPv4 addresses behind a saved host name.
 fn resolve(host: &str, port: u16) -> Vec<SocketAddrV4> {
     use std::net::ToSocketAddrs;
+    if Code::parse(host).is_some() {
+        return Vec::new();
+    }
     let Ok(addrs) = (host, port).to_socket_addrs() else { return Vec::new() };
     addrs
         .filter_map(|a| match a {

@@ -157,7 +157,7 @@ impl MainView {
         let codec_ix = CodecPref::ALL.iter().position(|c| *c == settings.codec).unwrap_or(0);
         let custom = settings.custom_mbps.to_string();
 
-        let addr = cx.new(|cx| InputState::new(window, cx).placeholder("被控端 IP，例如 192.168.1.20"));
+        let addr = cx.new(|cx| InputState::new(window, cx).placeholder("被控端的 IP 或设备码"));
         let password = cx.new(|cx| InputState::new(window, cx).placeholder("被控端显示的密码").masked(true));
         let custom_mbps = cx.new(|cx| InputState::new(window, cx).default_value(custom));
         let host_pw = cx.new(|cx| InputState::new(window, cx).placeholder("4 到 32 个字符"));
@@ -697,7 +697,7 @@ impl MainView {
                     .py_2()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child("正在搜索局域网里的设备…  请确认对方已打开 uulan 并允许被控，两台电脑在同一局域网。也可以在下面直接输入 IP。"),
+                    .child("正在搜索局域网里的设备…  请确认对方已打开 uulan 并允许被控，两台电脑在同一局域网。也可以在下面直接输入 IP 或设备码。"),
             );
         }
         for (i, f) in found.iter().enumerate() {
@@ -1506,9 +1506,10 @@ impl MainView {
         let s = self.state.read(cx);
         let (wanted, error, works) = (s.cfg.host.p2p, s.host_p2p_error.clone(), s.p2p_server_works);
         let server = s.cfg.host.p2p_server.trim_start_matches("https://").to_string();
+        let code = s.cfg.host.found_by();
         let g = group(&theme).child(setting_row(
             "允许从外网直连这台电脑",
-            Some("连过这台电脑的设备，不在同一个局域网时也能连。服务器（默认用 iroh 的公共服务器）只帮两边找到对方，画面和操作不经过它；有些网络不允许直连，会连不上。".into()),
+            Some("不在同一个局域网的设备，输入设备码和密码就能连。画面和操作不经过服务器；有些网络不允许直连，会连不上。".into()),
             Switch::new("host-p2p").checked(wanted).on_click(cx.listener(|this, c: &bool, _, cx| {
                 let c = *c;
                 this.state.update(cx, |s, cx| s.set_host_p2p(c, cx));
@@ -1543,7 +1544,7 @@ impl MainView {
                     None => div()
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child("自己架设的 iroh-relay，留空用公共服务器。改了以后，其他设备要在局域网里再连一次。"),
+                        .child("自己架设的 iroh-relay，留空用公共服务器。改了以后，其他设备要用新的设备码连。"),
                 })
         } else {
             v_flex()
@@ -1569,7 +1570,25 @@ impl MainView {
                     div().text_sm().text_color(color).child(text)
                 }))
         };
-        let g = g.when(wanted, |g| g.child(info_row("服务器", row, false, &theme)));
+        let g = g.when_some(code, |g, code| {
+            let copied = code.to_string();
+            let code = h_flex()
+                .gap_1()
+                .child(div().font_family(theme.mono_font_family.clone()).text_lg().child(code.to_string()))
+                .child(Button::new("p2p-code-copy").icon(IconName::Copy).ghost().small().tooltip("复制").on_click(cx.listener(
+                    move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copied.clone())),
+                )))
+                .child(
+                    Button::new("p2p-code-new")
+                        .icon(IconName::RefreshCw)
+                        .label("更换")
+                        .ghost()
+                        .small()
+                        .tooltip("旧的设备码不能再用")
+                        .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.new_code(cx)))),
+                );
+            g.child(info_row("设备码", code, false, &theme)).child(info_row("服务器", row, false, &theme))
+        });
         v_flex().gap_2().child(section("外网直连", &theme)).child(g).into_any_element()
     }
 

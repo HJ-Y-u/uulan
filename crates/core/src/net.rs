@@ -1352,8 +1352,26 @@ const HERE_FIRST: Duration = Duration::from_millis(400);
 
 /// Neither here nor from afar.
 #[cfg(feature = "p2p")]
-const NO_WAY: &str = "没有连上：对方不在这个局域网里，从外网也没能直接连通。\
-     请确认对方电脑开着，并且打开了「允许从外网直连」；都没问题的话，就是两边的网络不允许直连，换个网络（比如手机热点）再试";
+const NO_WAY: &str = "没有连上：对方不在这个局域网里，从外网也找不到它。请确认对方电脑开着，并且打开了「允许从外网直连」";
+#[cfg(feature = "p2p")]
+const NOBODY: &str = "找不到这台电脑。请检查设备码，并确认对方电脑开着、打开了「允许从外网直连」";
+#[cfg(feature = "p2p")]
+const NOT_STRAIGHT: &str = "找到了对方，但两边的网络不允许直连。换个网络（比如手机热点）再试";
+
+#[cfg(feature = "p2p")]
+fn not_straight(e: &anyhow::Error) -> bool {
+    e.downcast_ref() == Some(&uulan_p2p::NoWay::NotStraight)
+}
+
+/// By its code (设备码), from anywhere.
+#[cfg(feature = "p2p")]
+fn reach_code(code: &crate::code::Code, password: &str) -> Result<Reached> {
+    reach_door(&crate::known::door_of(code), password).map_err(|e| match e.downcast_ref::<uulan_p2p::NoWay>() {
+        Some(_) if not_straight(&e) => anyhow!(NOT_STRAIGHT),
+        Some(_) => anyhow!(NOBODY),
+        None => e,
+    })
+}
 
 /// At its address, or through its door if that doesn't lead there: whichever is first.
 #[cfg(feature = "p2p")]
@@ -1374,19 +1392,25 @@ fn reach_either(host: &str, port: u16, password: &str, door: crate::known::DoorA
     std::thread::Builder::new().name("reach-door".into()).spawn(move || {
         let _ = tx.send(reach_door(&door, &pw));
     })?;
+    let mut why = NO_WAY;
     for _ in 0..left {
         match rx.recv()? {
             Ok(r) => return Ok(r),
             Err(e) if e.is::<Refused>() => return Err(e),
+            Err(e) if not_straight(&e) => why = NOT_STRAIGHT,
             Err(_) => {}
         }
     }
-    bail!(NO_WAY)
+    bail!(why)
 }
 
 /// `connect`; `link`: through a stand-in for a far link (tests, UULAN_LINK).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn connect_over(host: &str, port: u16, p: &Params, link: Option<crate::testlink::Spec>) -> Result<Client> {
+    #[cfg(feature = "p2p")]
+    if let Some(code) = crate::code::Code::parse(host) {
+        return start(host, port, p, reach_code(&code, &p.password)?);
+    }
     #[cfg(feature = "p2p")]
     if let Some(door) = crate::known::door(host, port).filter(|_| link.is_none()) {
         return start(host, port, p, reach_either(host, port, &p.password, door)?);
@@ -1416,9 +1440,7 @@ fn start(host: &str, port: u16, p: &Params, r: Reached) -> Result<Client> {
     if let Some(k) = &keys {
         info.encrypted = true;
         crate::secure::session_started(info.token, k);
-        if let Some(ip) = real_ip {
-            crate::known::met(host, ip, port, &info.host_id, &info.far, &info.door);
-        }
+        crate::known::met(host, real_ip, port, &info.host_id, &info.far, &info.door);
     }
 
     let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;

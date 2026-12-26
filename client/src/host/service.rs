@@ -911,7 +911,7 @@ pub fn run_system_host() -> Result<()> {
         if let Err(e) = server.set_web(c.web && effective(c), &data_dir()) {
             log(format!("web: {e:#}"));
         }
-        if let Err(e) = server.set_p2p(c.found_at().filter(|_| effective(c)), &data_dir()) {
+        if let Err(e) = server.set_p2p(c.found_by().filter(|_| effective(c)).as_ref()) {
             log(format!("p2p: {e:#}"));
         }
     };
@@ -938,7 +938,7 @@ pub fn run_system_host() -> Result<()> {
         if effective(&c) != effective(&cfg) {
             server.set_enabled(effective(&c));
         }
-        if (c.web, c.found_at(), effective(&c)) != (cfg.web, cfg.found_at(), effective(&cfg)) {
+        if (c.web, c.found_by(), effective(&c)) != (cfg.web, cfg.found_by(), effective(&cfg)) {
             web(&c);
         }
         cfg = c;

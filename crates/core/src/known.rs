@@ -3,6 +3,7 @@
 //! their addresses on the private network they share with this one (Tailscale and the like), and
 //! their door for 外网直连, so that they are found away from home too.
 
+use crate::code::Code;
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
@@ -41,17 +42,18 @@ pub struct DoorAt {
 struct Devices(Vec<Device>);
 
 impl Devices {
-    fn met(&mut self, host: &str, addr: Ipv4Addr, port: u16, id: &str, far: &[Ipv4Addr], door: &DoorAt) {
-        let was = self.0.iter().position(|d| d.port == port && if id.is_empty() { d.addrs.contains(&addr) } else { d.id == id });
+    fn met(&mut self, host: &str, addr: Option<Ipv4Addr>, port: u16, id: &str, far: &[Ipv4Addr], door: &DoorAt) {
+        let here = |d: &Device| addr.is_some_and(|a| d.addrs.contains(&a));
+        let was = self.0.iter().position(|d| d.port == port && if id.is_empty() { here(d) } else { d.id == id });
         let mut d = was.map(|i| self.0.remove(i)).unwrap_or_default();
         // The address is this one's now.
         for x in self.0.iter_mut().filter(|x| x.port == port) {
-            x.addrs.retain(|a| *a != addr);
+            x.addrs.retain(|a| Some(*a) != addr);
         }
         d.id = id.to_string();
         d.port = port;
-        d.addrs.retain(|a| *a != addr);
-        d.addrs.insert(0, addr);
+        d.addrs.retain(|a| Some(*a) != addr);
+        d.addrs.splice(0..0, addr);
         d.addrs.truncate(KEEP_ADDRS);
         if host.parse::<Ipv4Addr>().is_err() && !d.names.iter().any(|n| n == host) {
             d.names.insert(0, host.to_string());
@@ -80,11 +82,14 @@ impl Devices {
     fn forget(&mut self, host: &str, port: u16) {
         match host.parse::<Ipv4Addr>() {
             Ok(addr) => {
-                for d in self.0.iter_mut().filter(|d| d.port == port) {
-                    d.addrs.retain(|a| *a != addr);
-                    d.far.retain(|a| *a != addr);
-                }
-                self.0.retain(|d| !d.addrs.is_empty());
+                self.0.retain_mut(|d| {
+                    let there = d.port == port && d.addrs.contains(&addr);
+                    if d.port == port {
+                        d.addrs.retain(|a| *a != addr);
+                        d.far.retain(|a| *a != addr);
+                    }
+                    !(there && d.addrs.is_empty())
+                });
             }
             Err(_) => self.0.retain(|d| d.port != port || !d.names.iter().any(|n| n == host)),
         }
@@ -117,9 +122,10 @@ fn update(f: impl FnOnce(&mut Devices)) {
 }
 
 /// An encrypted session with the device `id` at `addr` (`host` as the user has it) began; `far`: its
-/// addresses beyond the LAN. (Nothing on this computer itself is kept: tests, tunnels.)
-pub fn met(host: &str, addr: Ipv4Addr, port: u16, id: &str, far: &[Ipv4Addr], door: &DoorAt) {
-    if !addr.is_loopback() {
+/// addresses beyond the LAN. None: it was reached through its door. (Nothing on this computer itself
+/// is kept: tests, tunnels.)
+pub fn met(host: &str, addr: Option<Ipv4Addr>, port: u16, id: &str, far: &[Ipv4Addr], door: &DoorAt) {
+    if !addr.is_some_and(|a| a.is_loopback()) {
         update(|d| d.met(host, addr, port, id, far, door));
     }
 }
@@ -130,13 +136,23 @@ pub fn door(host: &str, port: u16) -> Option<DoorAt> {
     load().door(host, port, &id)
 }
 
+/// The same for one that is known by its code only.
+#[cfg(feature = "p2p")]
+pub fn door_of(code: &Code) -> DoorAt {
+    let id = uulan_p2p::id_of(code.key());
+    // (Met before: where it was met spares a lookup.)
+    let met = load().0.into_iter().map(|d| d.door).find(|d| d.id == id && code.server.is_empty());
+    met.unwrap_or(DoorAt { id, relay: code.server.clone() })
+}
+
 #[cfg(feature = "p2p")]
 pub use uulan_p2p::try_server;
 
 /// Those of the saved devices that have one.
 pub fn with_door(hosts: &[crate::config::SavedHost]) -> Vec<(String, u16)> {
     let d = load();
-    hosts.iter().filter(|h| d.door(&h.addr, h.port, &h.id).is_some()).map(|h| (h.addr.clone(), h.port)).collect()
+    let any = |h: &&crate::config::SavedHost| Code::parse(&h.addr).is_some() || d.door(&h.addr, h.port, &h.id).is_some();
+    hosts.iter().filter(any).map(|h| (h.addr.clone(), h.port)).collect()
 }
 
 /// Whether the device there was known to encrypt: then it is never spoken to without.
@@ -168,12 +184,12 @@ mod tests {
         let far = [Ipv4Addr::new(100, 64, 0, 9)];
         let (door, none) = (DoorAt { id: "d".into(), relay: String::new() }, DoorAt::default());
         let mut d = Devices::default();
-        d.met("10.0.0.1", at(1), 47800, "mac", &far, &door);
+        d.met("10.0.0.1", Some(at(1)), 47800, "mac", &far, &door);
         assert!(d.encrypts("", at(1), 47800) && d.encrypts("", far[0], 47800));
         assert!(!d.encrypts("", at(1), 47900) && !d.encrypts("", at(2), 47800));
         // It got another address, and another device its old one.
-        d.met("10.0.0.2", at(2), 47800, "mac", &far, &door);
-        d.met("pc.local", at(1), 47800, "pc", &[], &none);
+        d.met("10.0.0.2", Some(at(2)), 47800, "mac", &far, &door);
+        d.met("pc.local", Some(at(1)), 47800, "pc", &[], &none);
         assert_eq!((d.door("10.0.0.2", 47800, ""), d.door("10.0.0.1", 47800, ""), d.door("pc.local", 47800, "")), (Some(door.clone()), None, None));
         // It moved again, and only its discovery reply said so.
         assert_eq!((d.door("10.0.0.3", 47800, "mac"), d.door("10.0.0.2", 47800, "pc")), (Some(door), None));
@@ -185,5 +201,22 @@ mod tests {
         d.forget("pc.local", 47800);
         assert!(!d.encrypts("pc.local", at(1), 47800));
         assert_eq!(serde_json::from_slice::<Devices>(&serde_json::to_vec(&d).unwrap()).unwrap(), d);
+    }
+
+    /// Met by its code only: it has no address until it is met at one.
+    #[test]
+    fn a_device_known_by_its_code() {
+        let (code, door) = ("100000000008", DoorAt { id: "d".into(), relay: "r".into() });
+        let mut d = Devices::default();
+        d.met("10.0.0.1", Some(Ipv4Addr::new(10, 0, 0, 1)), 47800, "pc", &[], &DoorAt::default());
+        d.met(code, None, 47800, "mac", &[], &door);
+        assert_eq!((d.door(code, 47800, ""), d.door("10.0.0.9", 47800, "mac")), (Some(door.clone()), Some(door.clone())));
+        // Another one forgotten: it stays. At home it is the same device.
+        d.forget("10.0.0.1", 47800);
+        assert_eq!(d.0.len(), 1);
+        d.met("10.0.0.2", Some(Ipv4Addr::new(10, 0, 0, 2)), 47800, "mac", &[], &door);
+        assert_eq!((d.0.len(), d.door("10.0.0.2", 47800, "")), (1, Some(door)));
+        d.forget(code, 47800);
+        assert!(d.0.is_empty());
     }
 }

@@ -52,6 +52,9 @@ fn main() {
         os: Some(OS_MAC),
         ..Default::default()
     });
+    cfg.host.p2p_code = "482915073613".into();
+    // Known by its code only.
+    cfg.hosts.push(SavedHost { addr: "100000000008".into(), port: 47800, name: "办公室".into(), password: "123456".into(), ..Default::default() });
     cfg.hosts.push(SavedHost {
         addr: "192.168.1.30".into(),
         port: 47800,
@@ -75,6 +78,7 @@ fn main() {
         id: String::new(),
     }];
     let state = cx.update(|cx| cx.new(|cx| AppState::new_offline(platform, cfg, found, cx)));
+    cx.update(|cx| state.update(cx, |s, _| s.with_door = vec![("100000000008".into(), 47800)]));
     let (handle, _) = cx
         .update(|cx| {
             gpui_kit::open_window(

@@ -8,6 +8,7 @@ mod host;
 mod pool;
 
 use pool::swift;
+use uulan_core::code::Code;
 use uulan_core::config::{Config, EdgeSide, Settings};
 use uulan_core::files::{self, ClipFiles, Dir, EventFn, FileEvent, FileLink, PasteStart, Purpose, Transfers};
 use uulan_core::keymap::KeyMap;
@@ -161,13 +162,13 @@ fn reveal(path: &std::path::Path) {
 }
 
 /// `uulan --host`: the host without the main window, until the process is killed.
-pub fn run_host_cli(port: u16, password: &str, web: bool, p2p: Option<&str>) -> anyhow::Result<()> {
+pub fn run_host_cli(port: u16, password: &str, web: bool, p2p: Option<Code>) -> anyhow::Result<()> {
     MacHost.start(port, password, Box::new(|peer| eprintln!("host: {}", peer.as_ref().map_or("no session", |p| p.text.as_str()))))?;
     eprintln!("uulan host listening on TCP {port}");
     if let Some(p) = host::set_web(web)? {
         eprintln!("web viewer: https://<this computer's address>:{p}/");
     }
-    host::set_p2p(p2p)?;
+    host::set_p2p(p2p.as_ref())?;
     unsafe { ls_run_main_loop() };
     Ok(())
 }
@@ -213,8 +214,8 @@ impl HostBackend for MacHost {
         uulan_web::available()
     }
 
-    fn set_p2p(&self, at: Option<&str>) -> Result<(), String> {
-        host::set_p2p(at).map_err(|e| format!("{e:#}"))
+    fn set_p2p(&self, code: Option<&Code>) -> Result<(), String> {
+        host::set_p2p(code).map_err(|e| format!("{e:#}"))
     }
 
     fn try_p2p_server(&self, server: &str) -> Result<(), &'static str> {

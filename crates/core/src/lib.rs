@@ -7,6 +7,7 @@
 
 pub mod audio;
 pub mod clip_watch;
+pub mod code;
 pub mod config;
 pub mod device;
 pub mod keymap;

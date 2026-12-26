@@ -1420,9 +1420,9 @@ pub fn set_web(on: bool) -> anyhow::Result<Option<u16>> {
 }
 
 /// The door for viewers from other networks, while the host is on.
-pub fn set_p2p(at: Option<&str>) -> anyhow::Result<()> {
+pub fn set_p2p(code: Option<&uulan_core::code::Code>) -> anyhow::Result<()> {
     let Some(server) = SERVER.lock().unwrap().clone() else { return Ok(()) };
-    server.set_p2p(at, &uulan_core::config::data_dir().unwrap_or_else(std::env::temp_dir))
+    server.set_p2p(code)
 }
 
 pub fn disconnect() {

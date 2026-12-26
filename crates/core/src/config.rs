@@ -1,5 +1,6 @@
 //! Persistent settings, quality presets and remembered devices.
 
+use crate::code::Code;
 use crate::discovery::Found;
 use crate::keymap::KeyMap;
 use crate::net::Params;
@@ -403,22 +404,29 @@ pub struct HostConfig {
     pub port: u16,
     /// "允许网页控制": a browser can be the viewer too (crates/web).
     pub web: bool,
-    /// "允许从外网直连": devices that know this one reach it from other networks (crates/p2p).
+    /// "允许从外网直连": others reach this one from other networks (crates/p2p).
     pub p2p: bool,
     /// Where those devices find it: https://…, a server of the person's own (`check_server`); "": iroh's.
     pub p2p_server: String,
+    /// By what they find it, without the server (`Code`). "": none made yet.
+    pub p2p_code: String,
 }
 
 impl HostConfig {
-    /// For `set_p2p`: the server, None while it is off.
-    pub fn found_at(&self) -> Option<&str> {
-        self.p2p.then_some(&self.p2p_server)
+    /// 设备码, once there is one.
+    pub fn code(&self) -> Option<Code> {
+        Some(Code::parse(&self.p2p_code)?.met_at(self.p2p_server.clone()))
+    }
+
+    /// For `set_p2p`: None while it is off.
+    pub fn found_by(&self) -> Option<Code> {
+        self.code().filter(|_| self.p2p)
     }
 }
 
 impl Default for HostConfig {
     fn default() -> Self {
-        HostConfig { enabled: false, password: String::new(), port: crate::proto::DEFAULT_PORT, web: false, p2p: false, p2p_server: String::new() }
+        HostConfig { enabled: false, password: String::new(), port: crate::proto::DEFAULT_PORT, web: false, p2p: false, p2p_server: String::new(), p2p_code: String::new() }
     }
 }
 
@@ -682,6 +690,17 @@ pub fn check_server(typed: &str) -> Result<String, &'static str> {
         return Err("地址不对，应该像 relay.example.com 这样");
     }
     Ok(format!("https://{at}"))
+}
+
+/// 设备码 for the command-line host: this computer's, met at `server`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn own_code(server: String) -> Code {
+    let mut c = Config::load();
+    if c.host.code().is_none() {
+        c.host.p2p_code = Code::random().address();
+        c.save();
+    }
+    c.host.code().expect("just made").met_at(server)
 }
 
 /// A random 6-digit password for a new host.

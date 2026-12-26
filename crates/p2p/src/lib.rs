@@ -99,6 +99,29 @@ fn transport(alpn: &[u8]) -> QuicTransportConfig {
         .build()
 }
 
+/// Why a computer isn't reached (in the error of `Way::find`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NoWay {
+    /// It isn't where one asks for it.
+    NotThere,
+    /// It is, but the networks let nothing straight through.
+    NotStraight,
+}
+
+impl std::fmt::Display for NoWay {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(match self {
+            NoWay::NotThere => "not to be found",
+            NoWay::NotStraight => "no straight way",
+        })
+    }
+}
+
+/// What the door is known by that `key` opens.
+pub fn id_of(key: [u8; 32]) -> String {
+    SecretKey::from_bytes(&key).public().to_string()
+}
+
 /// The server where two computers find each other.
 #[derive(Clone, Debug, PartialEq)]
 enum Meet {
@@ -310,7 +333,7 @@ pub struct Door {
 }
 
 impl Door {
-    /// `key`: this computer's, always the same; what others find it by is derived from it. `server`:
+    /// `key`: this computer's; others find it by its `id_of`. `server`:
     /// where they find it (https://…; "": iroh's public ones).
     pub fn open(key: [u8; 32], server: &str, inside: Arc<dyn Inside>) -> Result<Door> {
         Door::with(key, inside, Meet::new(server)?, Straight::wanted())
@@ -435,10 +458,10 @@ impl Way {
         let (end, ended) = oneshot::channel::<()>();
         runtime().block_on(async {
             let ep = from.await?;
-            let c = tokio::time::timeout(FIND, ep.connect(to.clone(), SESSION)).await.context("it didn't answer")??;
+            let c = tokio::time::timeout(FIND, ep.connect(to.clone(), SESSION)).await.context(NoWay::NotThere)?.context(NoWay::NotThere)?;
             let Some(there) = until_straight(&c, FIND.saturating_sub(t0.elapsed())).await else {
                 c.close(1u32.into(), b"no straight way");
-                bail!("no straight way");
+                bail!(anyhow!("after {:.1?}", t0.elapsed()).context(NoWay::NotStraight));
             };
             let ok = watch(c.clone());
             let l = TcpListener::bind(local()).await?;
@@ -565,7 +588,9 @@ mod tests {
         assert!(door.address().1.starts_with("https://"));
         let t0 = Instant::now();
         let way = Way::to(door.ep.addr(), endpoint(SecretKey::generate(), &Meet::Public, Straight::None, false));
-        println!("viewer: {:#} after {:.1?}", way.err().unwrap(), t0.elapsed());
+        let why = way.err().unwrap();
+        println!("viewer: {why:#} after {:.1?}", t0.elapsed());
+        assert_eq!(why.downcast_ref(), Some(&NoWay::NotStraight));
         std::thread::sleep(Duration::from_secs(2));
     }
 
@@ -592,6 +617,9 @@ mod tests {
         let to = EndpointAddr::new(id.parse().unwrap()).with_relay_url(server.parse().unwrap());
         let way = Way::to(to, viewer(at)).unwrap();
         println!("a straight way after {:.1?}", way.took);
+        let nobody = Way::find(&id_of([9; 32]), "").err().unwrap();
+        println!("nobody: {nobody:#}");
+        assert_eq!(nobody.downcast_ref(), Some(&NoWay::NotThere));
     }
 
     /// A host that answers with what it gets, and from where it was told that comes.
@@ -629,7 +657,7 @@ mod tests {
         let host = Arc::new(Echo::new());
         let door = Door::with([7; 32], host.clone(), Meet::Nowhere, Straight::Any).unwrap();
         let to = door.ep.addr();
-        assert_eq!(door.address().0, SecretKey::from_bytes(&[7; 32]).public().to_string());
+        assert_eq!(door.address().0, id_of([7; 32]));
         let way = Way::to(to, endpoint(SecretKey::generate(), &Meet::Nowhere, Straight::Any, false)).unwrap();
         let mut b = [0u8; 2048];
 

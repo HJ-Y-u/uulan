@@ -6,14 +6,12 @@ use crate::{log, udp::Udp};
 use anyhow::{Context, Result};
 use std::any::Any;
 use std::net::SocketAddr;
-use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
+use uulan_core::code::Code;
 use uulan_core::known::DoorAt;
 
-const KEY_FILE: &str = "p2p-key";
-
 #[derive(Default)]
-pub(crate) struct Doorway(Mutex<Option<(uulan_p2p::Door, String)>>);
+pub(crate) struct Doorway(Mutex<Option<(uulan_p2p::Door, Code)>>);
 
 impl Doorway {
     /// Where viewers find the door, while it is open.
@@ -44,59 +42,21 @@ impl uulan_p2p::Inside for Inside {
 }
 
 impl Server {
-    /// 允许从外网直连: opens the door or closes it (None). `at`: the server where viewers find this
-    /// computer ("": iroh's). `dir`: where the door's key is kept, by which they know it.
-    pub fn set_p2p(self: &Arc<Self>, at: Option<&str>, dir: &Path) -> Result<()> {
+    /// 允许从外网直连: opens the door or closes it (None). `code`: 设备码, by which viewers find it.
+    pub fn set_p2p(self: &Arc<Self>, code: Option<&Code>) -> Result<()> {
         let mut g = self.doorway.0.lock().unwrap();
-        if g.as_ref().map(|(_, now)| now.as_str()) == at {
+        if g.as_ref().map(|(_, now)| now) == code {
             return Ok(());
         }
         if g.take().is_some() {
             log("p2p: off");
         }
-        if let Some(at) = at {
+        if let Some(code) = code {
             let inside = Inside { server: Arc::downgrade(self), udp: Arc::downgrade(&self.udp), port: self.port() };
-            let door = uulan_p2p::Door::open(key(dir)?, at, Arc::new(inside)).context("没能打开外网直连")?;
-            *g = Some((door, at.to_string()));
-            log(format!("p2p: on, found at {}", if at.is_empty() { "iroh's servers" } else { at }));
+            let door = uulan_p2p::Door::open(code.key(), &code.server, Arc::new(inside)).context("没能打开外网直连")?;
+            *g = Some((door, code.clone()));
+            log(format!("p2p: on, met at {}", if code.server.is_empty() { "iroh's servers" } else { &code.server }));
         }
         Ok(())
-    }
-}
-
-fn key(dir: &Path) -> Result<[u8; 32]> {
-    let path = dir.join(KEY_FILE);
-    if let Some(k) = std::fs::read(&path).ok().and_then(|b| b.try_into().ok()) {
-        return Ok(k);
-    }
-    let k = uulan_core::secure::random::<32>();
-    std::fs::create_dir_all(dir)?;
-    let _ = std::fs::remove_file(&path);
-    let mut open = std::fs::OpenOptions::new();
-    open.write(true).create_new(true);
-    // This user's only. (Someone who has it could stand in this computer's place, but gets no
-    // session without the password.)
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
-    std::io::Write::write_all(&mut open.open(&path)?, &k)?;
-    Ok(k)
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn the_key_stays_the_same() {
-        let dir = std::env::temp_dir().join(format!("uulan-p2p-key-{}", std::process::id()));
-        let k = super::key(&dir).unwrap();
-        assert_eq!(super::key(&dir).unwrap(), k);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(dir.join(super::KEY_FILE)).unwrap().permissions().mode() & 0o777, 0o600);
-        }
-        // Damaged: made anew.
-        std::fs::write(dir.join(super::KEY_FILE), b"short").unwrap();
-        assert_ne!(super::key(&dir).unwrap(), k);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

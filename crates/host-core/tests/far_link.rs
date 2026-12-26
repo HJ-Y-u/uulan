@@ -305,8 +305,9 @@ fn table() {
     }
 }
 
-/// 外网直连 as it is used: the device isn't where it was, so the viewer goes through its door. Over the
-/// internet (iroh's servers), and with UULAN_P2P_FAR=1 through this network's router.
+/// 外网直连 as it is used: by the code of a computer never met before, and to a known one that isn't
+/// where it was. Over the internet (iroh's servers), and with UULAN_P2P_FAR=1 through this network's
+/// router.
 #[test]
 #[ignore = "needs the internet; prints what it saw"]
 fn a_device_in_another_network_is_reached_through_its_door() {
@@ -324,8 +325,18 @@ fn a_device_in_another_network_is_reached_through_its_door() {
         }
     });
     let t = Instant::now();
-    server.set_p2p(Some(""), &dir).unwrap();
+    let code = uulan_core::code::Code::random();
+    server.set_p2p(Some(&code)).unwrap();
     println!("door open after {} ms", t.elapsed().as_millis());
+
+    // Never met. (The door needs a moment to be found.)
+    std::thread::sleep(Duration::from_secs(6));
+    let t = Instant::now();
+    let stranger = net::connect(&code.address(), 47800, &params()).unwrap();
+    println!("by its code after {} ms", t.elapsed().as_millis());
+    assert!(stranger.info.p2p && stranger.info.encrypted);
+    assert!(known::door(&code.address(), 47800).is_some());
+    drop(stranger);
 
     // At home once.
     let home = net::connect("127.0.0.1", server.port(), &params()).unwrap();
@@ -333,10 +344,7 @@ fn a_device_in_another_network_is_reached_through_its_door() {
     assert!(!door.id.is_empty() && !home.info.p2p);
     drop(home);
     // (Nobody has this address.)
-    known::met("192.0.2.7", std::net::Ipv4Addr::new(192, 0, 2, 7), server.port(), "id", &[], &door);
-    // The door needs a moment to be found.
-    std::thread::sleep(Duration::from_secs(4));
-
+    known::met("192.0.2.7", Some(std::net::Ipv4Addr::new(192, 0, 2, 7)), server.port(), "id", &[], &door);
     let wrong = net::Params { password: "no".into(), ..params() };
     println!("the wrong password: {}", net::connect("192.0.2.7", server.port(), &wrong).err().unwrap());
     let t0 = Instant::now();
