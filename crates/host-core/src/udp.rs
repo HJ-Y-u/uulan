@@ -2,6 +2,7 @@
 //! ping and telemetry in. Only packets carrying the current session token *and* coming from the
 //! TCP-authenticated peer IP are accepted.
 
+use crate::adapt::far::Train;
 use crate::log;
 use crate::stats::{StageSampler, StageSummary};
 use crate::telemetry::ClientTelemetry;
@@ -39,6 +40,8 @@ pub struct Handlers {
     pub ready: Box<dyn Fn() + Send + Sync>,
     /// A telemetry report (sessions that granted F_TELEMETRY).
     pub telemetry: Box<dyn Fn(ClientTelemetry) + Send + Sync>,
+    /// How a train of packets arrived (`send_train`).
+    pub train: Box<dyn Fn(Train) + Send + Sync>,
 }
 
 #[derive(Default)]
@@ -82,6 +85,8 @@ struct Queues {
     audio: Vec<(u32, Vec<u8>, u32)>,
     audio_nacks: Vec<(u32, u32)>,
     video: VecDeque<VideoJob>,
+    /// A train to send once nothing else is waiting: its number, and how fast (kbit/s).
+    train: Option<(u32, u32)>,
     gen: u64,
     wake: bool,
 }
@@ -290,8 +295,17 @@ impl Udp {
         self.loss_ppm.store((loss * 1e6) as u64, Relaxed);
     }
 
-    fn sends_repair(&self) -> bool {
+    /// The viewer takes repair packets (and answers trains), and is far enough away.
+    pub(crate) fn sends_repair(&self) -> bool {
         self.far_rtt_us.load(Relaxed) != 0 && self.fec.load(Relaxed)
+    }
+
+    /// Sends a train of packets at `kbps`, once the viewer's address is known and no video waits.
+    pub(crate) fn send_train(&self, id: u32, kbps: u32) {
+        let mut q = self.q.lock().unwrap();
+        q.train = Some((id, kbps));
+        q.wake = true;
+        self.cv.notify_one();
     }
 
     pub fn end_session(&self, token: u32) {
@@ -341,6 +355,7 @@ impl Udp {
         q.audio.clear();
         q.audio_nacks.clear();
         q.video.clear();
+        q.train = None;
         q.gen += 1;
         q.wake = true;
         self.backlog.store(0, Relaxed);
@@ -510,6 +525,12 @@ impl Udp {
                 w.u64(now_us());
                 self.send_raw(&w.0, &to);
             }
+            U_PROBE_ANSWER => {
+                let (Some(id), Some(got), Some(count), Some(bytes), Some(span_us)) = (r.u32(), r.u16(), r.u16(), r.u32(), r.u32()) else { return };
+                if let Some(h) = handlers {
+                    (h.train)(Train { id, got: got as u32, count: count as u32, bytes, span_us });
+                }
+            }
             U_TELEMETRY if telem => {
                 if let (Some(t), Some(h)) = (ClientTelemetry::parse(&p[8..]), handlers) {
                     if t.rtt_min_us > 0 {
@@ -614,6 +635,8 @@ struct Sender {
     /// Repair packets per block beyond what the loss calls for: more while the viewer has to ask for
     /// packets all the same (they get lost in bunches).
     extra_rows: f64,
+    /// Waits for the viewer's address, and for the first frame to go out before it.
+    train: Option<(u32, u32)>,
     last_frame_id: u32,
     last_send: Option<Instant>,
     pace_next: Option<Instant>,
@@ -630,6 +653,7 @@ impl Sender {
             order: VecDeque::new(),
             sound: VecDeque::new(),
             extra_rows: 0.0,
+            train: None,
             last_frame_id: 0,
             last_send: None,
             pace_next: None,
@@ -650,6 +674,7 @@ impl Sender {
                     self.order.clear();
                     self.sound.clear();
                     self.extra_rows = 0.0;
+                    self.train = None;
                     self.last_frame_id = 0;
                     self.last_send = None;
                     self.pace_next = None;
@@ -658,6 +683,7 @@ impl Sender {
                 if !has_high {
                     video = q.video.pop_front();
                 }
+                self.train = q.train.take().or(self.train);
                 if !has_high && video.is_none() {
                     // Idle: wait for work or the next heartbeat.
                     let wait = match self.last_send {
@@ -679,6 +705,9 @@ impl Sender {
             }
             if let Some(job) = video {
                 self.process_video(job);
+            } else if let (Some((id, kbps)), true, (Some(to), cur)) = (self.train, self.last_frame_id != 0, self.udp.target()) {
+                self.train = None;
+                self.process_train(id, kbps, &to, cur);
             }
             if self.last_frame_id != 0 && self.last_send.is_some_and(|t| t.elapsed() >= Duration::from_millis(20)) {
                 self.heartbeat();
@@ -766,6 +795,22 @@ impl Sender {
             self.udp.send_raw(&w.0, to);
             self.udp.stats.repair_bytes.fetch_add(p.len() as u64, Relaxed);
             self.charge(w.0.len() + 42, true);
+        }
+    }
+
+    /// 20 ms of packets at `kbps`, one after the other. Over a link that carries less they arrive
+    /// further apart.
+    fn process_train(&mut self, id: u32, kbps: u32, to: &Target, token: u32) {
+        self.mbps = (kbps as u64).div_ceil(1000).max(MIN_PACE_MBPS);
+        let count = (kbps as usize * 20 / (PROBE_BYTES * 8)).clamp(15, 160);
+        // (No burst at the start.)
+        self.pace_next = Some(Instant::now());
+        for i in 0..count {
+            let mut w = Writer::with_capacity(PROBE_BYTES);
+            w.udp_header(U_PROBE, 0, token).u32(id).u16(i as u16).u16(count as u16);
+            w.0.resize(PROBE_BYTES, 0);
+            self.udp.send_raw(&w.0, to);
+            self.charge(PROBE_BYTES + 42, i + 1 < count);
         }
     }
 
@@ -999,6 +1044,7 @@ mod tests {
             mouse_move: Box::new(|_, _| {}),
             mouse_rel: Box::new(|_, _| {}),
             telemetry: Box::new(|_| {}),
+            train: Box::new(|_| {}),
         };
         udp.begin_session(TOKEN, Ipv4Addr::LOCALHOST, true, None, handlers);
         let viewer = UdpSocket::bind(("127.0.0.1", 0)).unwrap();

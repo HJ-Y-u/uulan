@@ -134,7 +134,17 @@ pub const U_FEC: u8 = 0x1C;
 /// and all of them (without their UDP header) added up with XOR, shorter ones filled up with 0.
 pub const U_AUDIO_FEC: u8 = 0x1D;
 pub const AUDIO_GROUP: usize = 4;
-/// Hello stream trailer: the viewer takes U_FEC and U_AUDIO_FEC.
+/// Host -> client, to a viewer with CAP_FEC: one of a train of packets that shows what the link carries.
+/// u32 number of the train, u16 which one, u16 how many, filled up to PROBE_BYTES (small enough for
+/// every tunnel).
+pub const U_PROBE: u8 = 0x1E;
+pub const PROBE_BYTES: usize = 1200;
+/// Client -> host, once the last one is here or none came for PROBE_WAIT_US: u32 number of the train,
+/// u16 how many came, u16 of how many, u32 bytes of those after the first, u32 us from the first to the
+/// last.
+pub const U_PROBE_ANSWER: u8 = 0x1F;
+pub const PROBE_WAIT_US: u64 = 60_000;
+/// Hello stream trailer: the viewer takes U_FEC and U_AUDIO_FEC, and answers U_PROBE.
 pub const CAP_FEC: u32 = 1 << 15;
 /// A round trip above this is no LAN: asking again for what was lost takes noticeably long, and the
 /// delay says nothing about congestion.

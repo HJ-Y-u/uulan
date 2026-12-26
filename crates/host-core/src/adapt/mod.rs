@@ -8,7 +8,7 @@ pub mod controller;
 pub mod far;
 pub mod pace;
 
-use far::{Distance, FarLink, Report};
+use far::{Distance, FarLink, Report, Train};
 pub use controller::{AdaptiveController, OneSecMetrics, RateChange};
 pub use pace::PaceController;
 
@@ -192,6 +192,7 @@ impl Adaptation {
                         expected: d.pkts_expected,
                         missing: d.pkts_missing_orig,
                         sent_kbps: self.sent_kbps.iter().sum::<f64>() as u32 / 2,
+                        now_kbps: self.sent_kbps[1] as u32,
                     },
                     now_us,
                 );
@@ -199,12 +200,39 @@ impl Adaptation {
                 out.extend(self.ctrl.far_kbps(kbps, far.held_down(), now_us).map(Action::Rate));
             }
         }
+        self.far_pace(h.regions);
+        let new = self.pace_mbps();
+        if new != was {
+            out.push(Action::Pace { old: was, new });
+        }
+        out
+    }
+
+    fn far_pace(&mut self, regions: bool) {
         if let Some(far) = &self.far {
-            let mbps = far.pace_mbps(h.regions);
+            let mbps = far.pace_mbps(regions);
             if mbps.abs_diff(self.far_mbps) * 20 > self.far_mbps {
                 self.far_mbps = mbps;
             }
         }
+    }
+
+    /// Whether to send a train of packets now that shows what a far link carries: its number, and how
+    /// fast (kbit/s).
+    pub fn probe(&mut self, now_us: u64) -> Option<(u32, u32)> {
+        self.far.as_mut()?.probe(now_us)
+    }
+
+    /// How it arrived. `regions`: as in [`HostInterval`].
+    pub fn on_train(&mut self, t: &Train, regions: bool, now_us: u64) -> Vec<Action> {
+        let mut out = Vec::new();
+        let was = self.pace_mbps();
+        if let Some(far) = &mut self.far {
+            far.on_train(t, now_us);
+            let kbps = video_kbps(far, self.repair_share);
+            out.extend(self.ctrl.far_kbps(kbps, far.held_down(), now_us).map(Action::Rate));
+        }
+        self.far_pace(regions);
         let new = self.pace_mbps();
         if new != was {
             out.push(Action::Pace { old: was, new });

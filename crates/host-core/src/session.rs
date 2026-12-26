@@ -3,6 +3,7 @@
 //! file connection. The platform only opens capture/encode, injects input and reads/writes its
 //! clipboard (platform.rs).
 
+use crate::adapt::far::Train;
 use crate::adapt::{Action, Adaptation, AdaptiveController, HostInterval, PaceController};
 use crate::hello::{self, Hello, HelloAck, HelloError};
 use crate::inject::InputQueue;
@@ -74,6 +75,8 @@ enum Cmd {
     Switched(VideoInfo),
     /// The second screen was moved.
     Side(Option<Side>),
+    /// How a train of packets arrived.
+    Train(Train),
     Stop,
 }
 
@@ -930,7 +933,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream, waiting: crate::server
     *session.input.lock().unwrap() = input.clone();
     {
         let (i1, i2) = (input.clone(), input.clone());
-        let (l, s) = (Arc::downgrade(&link), Arc::downgrade(&session));
+        let (l, l2, s) = (Arc::downgrade(&link), Arc::downgrade(&link), Arc::downgrade(&session));
         server.udp.begin_session(
             token,
             ip,
@@ -955,6 +958,11 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream, waiting: crate::server
                 telemetry: Box::new(move |t| {
                     if let Some(s) = s.upgrade() {
                         s.inbox.lock().unwrap().push(t, now_us());
+                    }
+                }),
+                train: Box::new(move |t| {
+                    if let Some(ctl) = l2.upgrade().and_then(|l| l.ctl.lock().unwrap().clone()) {
+                        let _ = ctl.send(Cmd::Train(t));
                     }
                 }),
             },
@@ -1199,6 +1207,7 @@ struct Control {
 
 impl Control {
     fn run(mut self, rx: Receiver<Cmd>) {
+        self.probe();
         let mut next = Instant::now() + TICK;
         loop {
             match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
@@ -1229,8 +1238,10 @@ impl Control {
                         self.publish();
                     }
                 }
+                Ok(Cmd::Train(t)) => self.on_train(&t),
                 Err(RecvTimeoutError::Timeout) => {
                     self.tick();
+                    self.probe();
                     next += TICK;
                     if next < Instant::now() {
                         next = Instant::now() + TICK;
@@ -1241,6 +1252,39 @@ impl Control {
                 return;
             }
         }
+    }
+
+    /// Sends a train of packets when it is time for one. (Nobody looks at a minimized viewer.)
+    fn probe(&mut self) {
+        let udp = &self.session.udp;
+        if self.telemetry && !self.hidden && udp.sends_repair() {
+            if let Some((id, kbps)) = self.adapt.probe(now_us()) {
+                udp.send_train(id, kbps);
+            }
+        }
+    }
+
+    fn on_train(&mut self, t: &Train) {
+        let before = self.adapt.ctrl.net_cap_kbps();
+        let mut reason = None;
+        for act in self.adapt.on_train(t, self.regions.active(), now_us()) {
+            match act {
+                Action::Pace { new, .. } => self.session.udp.set_pace_mbps(new as u64),
+                Action::Rate(c) => {
+                    self.regions.changed(&c);
+                    reason = Some(c.reason);
+                    if c.net_cap_kbps.abs_diff(before) * 10 > before {
+                        log(format!("the link carries more or less than thought: {before} -> {} kbps", c.net_cap_kbps));
+                    }
+                    if let Some(t) = &self.tlog {
+                        t.event("rate_change", telemetry_log::rate_change(&c));
+                    }
+                }
+                Action::Congest { .. } => {}
+            }
+        }
+        self.retarget(reason);
+        self.probe();
     }
 
     fn link(&self) -> &SessionLink {

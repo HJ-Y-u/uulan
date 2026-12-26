@@ -1548,6 +1548,17 @@ struct Asm {
     blocks: usize,
 }
 
+/// The packets of a U_PROBE train so far.
+struct Train {
+    id: u32,
+    count: u16,
+    got: u16,
+    /// Without the first.
+    bytes: u32,
+    first_us: u64,
+    last_us: u64,
+}
+
 impl Asm {
     fn placeholder(now: u64, alive: u64) -> Self {
         Asm {
@@ -1662,6 +1673,7 @@ struct UdpRx {
     /// When the last repair packet came. While the host sends them after its frames, a hole may fill
     /// without asking.
     fec_seen_us: u64,
+    train: Option<Train>,
     /// The last sound packets (what follows their UDP header), for U_AUDIO_FEC.
     sound: VecDeque<(u32, Vec<u8>)>,
     /// Link-alive clock: follows the wall clock while packets keep arriving, but a silence adds
@@ -1744,6 +1756,7 @@ impl UdpRx {
             rtt_period: 0,
             fec_seen_us: 0,
             sound: VecDeque::new(),
+            train: None,
             last_rx_us: 0,
             alive_at_rx: 0,
             repair_us: 0,
@@ -2111,6 +2124,20 @@ impl UdpRx {
                     self.on_sound(&sum[..len], rx_now);
                 }
             }
+            // (A browser gets packets in heaps: when each came says nothing there.)
+            U_PROBE if cfg!(not(target_arch = "wasm32")) => {
+                let (Some(id), Some(i), Some(count)) = (r.u32(), r.u16(), r.u16()) else { return };
+                let t = match &mut self.train {
+                    Some(t) if t.id == id => t,
+                    t => t.insert(Train { id, count, got: 0, bytes: 0, first_us: rx_now, last_us: rx_now }),
+                };
+                t.got += 1;
+                t.bytes += if t.got > 1 { p.len() as u32 } else { 0 };
+                t.last_us = rx_now;
+                if i + 1 >= count {
+                    self.answer_train();
+                }
+            }
             U_HEARTBEAT => {
                 self.big_lost_heartbeats = self.big_lost_heartbeats.saturating_add(1);
                 if let Some(last) = r.u32() {
@@ -2127,6 +2154,13 @@ impl UdpRx {
             }
             _ => {}
         }
+    }
+
+    fn answer_train(&mut self) {
+        let Some(t) = self.train.take() else { return };
+        let mut w = Writer::with_capacity(24);
+        w.udp_header(U_PROBE_ANSWER, 0, self.token).u32(t.id).u16(t.got).u16(t.count).u32(t.bytes).u32((t.last_us - t.first_us) as u32);
+        self.send(&w.0);
     }
 
     /// A sound packet, after its UDP header.
@@ -2339,6 +2373,9 @@ impl UdpRx {
     }
 
     fn tick(&mut self, now: u64) {
+        if self.train.as_ref().is_some_and(|t| now.saturating_sub(t.last_us) > PROBE_WAIT_US) {
+            self.answer_train();
+        }
         self.ask_for_audio(now);
         self.log_audio(now);
         // With telemetry, ping often: the host judges queueing by the smallest RTT of each

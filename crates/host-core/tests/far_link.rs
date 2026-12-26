@@ -12,7 +12,10 @@ use uulan_host_core::*;
 
 const SIZE: (u32, u32) = (1920, 1080);
 
-struct FakeHost;
+/// `office`: the screen moves for one second in five and is still in between.
+struct FakeHost {
+    office: bool,
+}
 
 impl Host for FakeHost {
     fn os(&self) -> u8 {
@@ -28,15 +31,15 @@ impl Host for FakeHost {
         vec![DisplayInfo { id: 1, width: SIZE.0 as u16, height: SIZE.1 as u16, main: true, name: "Fake".into() }]
     }
     fn open(&self, _: &DisplayRequest, link: Arc<SessionLink>, _: Option<Kept>) -> Result<Box<dyn HostSession>, Refusal> {
-        Ok(Box::new(FakeSession(link)))
+        Ok(Box::new(FakeSession(link, self.office)))
     }
 }
 
-struct FakeSession(Arc<SessionLink>);
+struct FakeSession(Arc<SessionLink>, bool);
 
 impl HostSession for FakeSession {
     fn displays(&self) -> Vec<DisplayInfo> {
-        FakeHost.displays()
+        FakeHost { office: self.1 }.displays()
     }
     fn display(&self) -> (u32, String) {
         (1, "Fake".into())
@@ -51,6 +54,7 @@ impl HostSession for FakeSession {
             key: AtomicBool::new(true),
             stop: AtomicBool::new(false),
             encoded: AtomicU32::new(0),
+            office: self.1,
         });
         let (v2, link) = (v.clone(), self.0.clone());
         std::thread::spawn(move || v2.run(out, link));
@@ -70,12 +74,14 @@ struct FakeVideo {
     key: AtomicBool,
     stop: AtomicBool,
     encoded: AtomicU32,
+    office: bool,
 }
 
 impl FakeVideo {
     /// A busy screen: every frame about its share of the bitrate, a keyframe five times that.
     fn run(&self, out: FrameOut, link: Arc<SessionLink>) {
-        let mut next = Instant::now();
+        let begun = Instant::now();
+        let mut next = begun;
         while !self.stop.load(Relaxed) && !link.stopped() {
             let fps = self.fps.load(Relaxed).max(1);
             next += Duration::from_micros(1_000_000 / fps as u64);
@@ -84,10 +90,16 @@ impl FakeVideo {
             if out.backlog_us() > udp::BACKLOG_HOLD_US {
                 continue;
             }
+            let still = self.office && begun.elapsed().as_secs() % 5 != 0;
+            if still && !self.key.load(Relaxed) && self.next_id.load(Relaxed) > 1 {
+                std::thread::sleep(Duration::from_millis(200));
+                next = Instant::now();
+            }
             let id = self.next_id.fetch_add(1, Relaxed);
             let key = self.key.swap(false, Relaxed) || id == 1;
             let mean = self.kbps.load(Relaxed) as usize * 125 / fps as usize;
             let size = mean * (70 + (id as usize * 37) % 60) / 100 * if key { 5 } else { 1 };
+            let size = if still && !key { 300 } else { size };
             let mut data = vec![id as u8; size.max(64)];
             let t = net::now_us();
             data[..8].copy_from_slice(&t.to_le_bytes());
@@ -167,7 +179,7 @@ struct Seen {
 /// `settle`: seconds left out of everything but `first_ms`.
 fn watch(link: Option<Spec>, settle: f64, secs: f64) -> Seen {
     let opts = Options { port: 0, password: "pw".into(), discovery: false, ..Default::default() };
-    let server = Server::start(Arc::new(FakeHost), opts).unwrap();
+    let server = Server::start(Arc::new(FakeHost { office: false }), opts).unwrap();
     let t0 = Instant::now();
     let client = net::connect_over("127.0.0.1", server.port(), &params(), link).unwrap();
     client.signal_video_ready();
@@ -265,5 +277,58 @@ fn table() {
             "| {name} | {:.0} | {:.1} | {a:.0} / {b:.0} / {c:.0} | {} | {:.0} | {} | {} | {:.1} |",
             s.first_ms, s.fps, s.freezes, s.frozen_ms, s.keyframes_asked, s.dropped, s.mbit
         );
+    }
+}
+
+/// Trains of packets show what the link carries before the picture needs it.
+#[test]
+fn a_far_link_is_measured_at_once() {
+    let opts = Options { port: 0, password: "pw".into(), discovery: false, ..Default::default() };
+    let server = Server::start(Arc::new(FakeHost { office: true }), opts).unwrap();
+    let link = Spec::parse("rtt=30,mbit=100").unwrap();
+    let client = net::connect_over("127.0.0.1", server.port(), &params(), Some(link)).unwrap();
+    client.signal_video_ready();
+    let t0 = Instant::now();
+    // The picture alone would take ten seconds, and longer when it is still.
+    while client.stats.target_kbps.load(Relaxed) < 25_000 {
+        assert!(t0.elapsed() < Duration::from_secs(4), "{} kbps", client.stats.target_kbps.load(Relaxed));
+        let _ = client.frames.recv_timeout(Duration::from_millis(20));
+    }
+}
+
+/// How soon the bitrate is what the link carries: always something moving, and mostly still.
+#[test]
+#[ignore = "takes half a minute; prints a table"]
+fn how_soon() {
+    const AT: [f64; 7] = [1.0, 2.0, 3.0, 5.0, 10.0, 20.0, 30.0];
+    let run = |office: bool, link: Spec| {
+        let opts = Options { port: 0, password: "pw".into(), discovery: false, ..Default::default() };
+        let server = Server::start(Arc::new(FakeHost { office }), opts).unwrap();
+        let t0 = Instant::now();
+        let client = net::connect_over("127.0.0.1", server.port(), &params(), Some(link)).unwrap();
+        client.signal_video_ready();
+        let mut seen = Vec::new();
+        while seen.len() < AT.len() {
+            let _ = client.frames.recv_timeout(Duration::from_millis(20));
+            if t0.elapsed().as_secs_f64() >= AT[seen.len()] {
+                seen.push(client.stats.target_kbps.load(Relaxed) as f64 / 1000.0);
+            }
+        }
+        drop(client);
+        server.disconnect();
+        seen
+    };
+    let only = std::env::var("UULAN_FAR_LINK").ok();
+    let runs: Vec<_> = LINKS
+        .iter()
+        .skip(2)
+        .filter(|(name, _)| only.as_ref().is_none_or(|o| o == name))
+        .flat_map(|(name, link)| [false, true].map(|office| (name, office, Spec::parse(link).unwrap())))
+        .map(|(name, office, link)| (name, office, std::thread::spawn(move || run(office, link))))
+        .collect();
+    println!("| 线路 | 画面 | 目标 Mbit/s，连上后 {} s |", AT.map(|t| t.to_string()).join(" / "));
+    for (name, office, r) in runs {
+        let seen: Vec<_> = r.join().unwrap().iter().map(|m| format!("{m:.1}")).collect();
+        println!("| {name} | {} | {} |", if office { "时动时静" } else { "一直在动" }, seen.join(" / "));
     }
 }

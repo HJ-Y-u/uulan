@@ -5,6 +5,8 @@
 //!
 //! - It starts at [`START_KBPS`] and goes up by a sixth each time until packets begin to queue, then
 //!   in small steps. Only while the picture uses it: a still screen says nothing about the link.
+//! - So as not to wait for that, at the start and while the screen is still, a train of packets goes
+//!   out now and then ([`FarLink::probe`]): how far apart they arrive is what the link carries.
 //! - Full shows in the round trip: packets that queue take longer than the least it took lately.
 //!   Then the bitrate goes to what arrived meanwhile, and a bit below for the queue to empty.
 //! - Loss alone counts only when it is far more than this link usually has: it is repaired
@@ -23,6 +25,15 @@ const PACE: f64 = 2.5;
 /// Region updates keep to a slow link by waiting for the last ones to be sent, so that has to take as
 /// long as it does on the link.
 const PACE_REGIONS: f64 = 1.15;
+/// A train is sent this much faster than the bitrate it is to prove, and never faster than that.
+const PROBE_PACE: f64 = 1.2;
+const PROBE_MAX_KBPS: f64 = 200_000.0;
+/// Between trains, once the first ones are through; longer while they show nothing new.
+const PROBE_EVERY_US: u64 = 5_000_000;
+const PROBE_SELDOM_US: u64 = 30_000_000;
+/// After the link was full right after a train said it wasn't (some let a short burst through at any
+/// speed): that long without.
+const PROBE_FOOLED_US: u64 = 60_000_000;
 
 /// What a report says about the link.
 #[derive(Clone, Copy, Debug, Default)]
@@ -32,8 +43,21 @@ pub struct Report {
     pub rtt_p95_us: u64,
     pub expected: u32,
     pub missing: u32,
-    /// Sent by the host since the last one, repair packets too.
+    /// Sent by the host since the last two, repair packets too; and since the last one.
     pub sent_kbps: u32,
+    pub now_kbps: u32,
+}
+
+/// How a train of packets arrived.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Train {
+    pub id: u32,
+    /// Of `count` sent.
+    pub got: u32,
+    pub count: u32,
+    /// Those after the first, and the time from the first to the last.
+    pub bytes: u32,
+    pub span_us: u32,
 }
 
 #[derive(Debug)]
@@ -56,6 +80,16 @@ pub struct FarLink {
     /// Cuts in a row that didn't make the queue shorter, and the bitrate and queue before them.
     in_vain: u32,
     before: (f64, u64),
+    /// The picture uses the bitrate.
+    used: bool,
+    /// The train on its way: its number, the bitrate it is to prove, and since when.
+    train: Option<(u32, f64, u64)>,
+    trains: u32,
+    next_train_us: u64,
+    train_every_us: u64,
+    /// What a train last raised the bitrate to, and when; and trains in a row that got less through.
+    raised: (f64, u64),
+    less: u32,
 }
 
 impl FarLink {
@@ -75,6 +109,13 @@ impl FarLink {
             much_loss: 0,
             in_vain: 0,
             before: (0.0, 0),
+            used: false,
+            train: None,
+            trains: 0,
+            next_train_us: 0,
+            train_every_us: PROBE_EVERY_US,
+            raised: (0.0, 0),
+            less: 0,
         }
     }
 
@@ -102,6 +143,63 @@ impl FarLink {
         rate.ceil().max(2.0) as u32
     }
 
+    /// Whether to send a train of packets now: its number, and how fast (kbit/s).
+    pub fn probe(&mut self, now_us: u64) -> Option<(u32, u32)> {
+        if self.train.is_some_and(|(_, _, at)| now_us.saturating_sub(at) < 2 * self.rtt_us() + 1_000_000) {
+            return None;
+        }
+        let wanted = self.starting || !self.used;
+        if !wanted || self.in_vain > 0 || self.queue_us > 15_000 || now_us < self.next_train_us {
+            return None;
+        }
+        let aim = (self.kbps * if self.starting { 3.0 } else { 2.0 }).min(self.max_kbps as f64);
+        self.trains += 1;
+        self.train = Some((self.trains, aim, now_us));
+        // (Its answer may get lost, or the viewer be too old for one.)
+        self.next_train_us = now_us + self.train_every_us;
+        Some((self.trains, (aim * PROBE_PACE).min(PROBE_MAX_KBPS) as u32))
+    }
+
+    pub fn on_train(&mut self, t: &Train, now_us: u64) {
+        let Some((_, aim, _)) = self.train.take_if(|(id, _, _)| *id == t.id) else { return };
+        if t.got * 5 < t.count * 4 || t.span_us == 0 || self.in_vain > 0 {
+            return;
+        }
+        let sent = (aim * PROBE_PACE).min(PROBE_MAX_KBPS);
+        let got = t.bytes as f64 * 8_000.0 / t.span_us as f64;
+        let all = got > sent * 0.85;
+        // (Room for the queue of a key frame to empty.)
+        let fits = if all { aim } else { got * 0.8 };
+        let old = self.kbps;
+        if fits > old {
+            self.less = 0;
+            self.kbps = fits.min(self.max_kbps as f64);
+            self.raised = (self.kbps, now_us);
+            // Reports from before it say nothing about it.
+            self.next_raise_us = now_us + self.rtt_us() + 700_000;
+        } else if !self.used && fits < old * 0.7 {
+            // The path got narrower meanwhile. (One train alone may just have been held up.)
+            self.less += 1;
+            if self.less < 2 {
+                self.next_train_us = now_us + 1_000_000;
+                return;
+            }
+            self.less = 0;
+            self.kbps = fits.max(FLOOR_KBPS as f64);
+        } else {
+            self.less = 0;
+        }
+        if all && self.starting && self.kbps < self.max_kbps as f64 {
+            self.next_train_us = now_us;
+            return;
+        }
+        self.full_at = if all { f64::INFINITY } else { got.max(self.kbps) };
+        self.starting = false;
+        let new = (self.kbps - old).abs() > old * 0.1;
+        self.train_every_us = if new { PROBE_EVERY_US } else { (self.train_every_us * 2).min(PROBE_SELDOM_US) };
+        self.next_train_us = now_us + self.train_every_us;
+    }
+
     pub fn on_report(&mut self, r: &Report, now_us: u64) {
         let share = if r.expected > 0 { r.missing.min(r.expected) as f64 / r.expected as f64 } else { 0.0 };
         if r.rtt_min_us > 0 {
@@ -111,13 +209,22 @@ impl FarLink {
         let base = self.rtt_us();
         // A report of nothing but loss: the pings got lost in the same queue.
         // A round trip that was never short is a queue and not jitter; while that grows, the longest
-        // is the latest one.
+        // is the latest one. (Behind one frame of the picture a ping waits a few ms, and all of a
+        // report's may: they go out every third frame.)
         let queue = match r.rtt_min_us {
             0 => self.queue_us,
-            min if min > base + 4_000 && min > base + self.queue_us => r.rtt_p95_us.max(min) - base,
+            min if min > base + 8_000 && min > base + self.queue_us => r.rtt_p95_us.max(min) - base,
             min => min - base,
         };
+        // Next to nothing on its way: whatever makes the round trip longer (Wi-Fi asleep between two
+        // packets, somebody else's download), sending less doesn't make it shorter.
+        let little = self.kbps * 0.15;
+        let still = (r.now_kbps as f64) < little && (r.expected as f64) * 1200.0 * 8.0 / 500.0 < little;
         let last = std::mem::replace(&mut self.queue_us, queue);
+        if still {
+            (self.used, self.in_vain, self.much_loss) = (false, 0, 0);
+            return;
+        }
         let full = queue > (base / 4).clamp(15_000, 40_000);
         self.much_loss = if r.expected >= 50 && share > (2.0 * self.usual_loss + 0.05).max(0.1) { self.much_loss + 1 } else { 0 };
         let arrived = r.sent_kbps as f64 * (1.0 - share);
@@ -146,8 +253,10 @@ impl FarLink {
                 (self.in_vain, self.queue_us) = (0, 0);
                 return;
             }
-            // As much as got through, and less while a long queue empties.
-            let fits = if arrived > self.kbps * 0.5 { arrived.min(self.kbps) } else { self.kbps * 0.85 };
+            // As much as got through (unless the picture didn't need more), and less while a long
+            // queue empties.
+            let filled = r.sent_kbps as f64 > self.kbps * 0.7 && arrived > self.kbps * 0.5;
+            let fits = if filled { arrived.min(self.kbps) } else { self.kbps * 0.85 };
             if self.in_vain == 0 {
                 // (Later ones only empty the queue.)
                 self.full_at = fits;
@@ -156,6 +265,10 @@ impl FarLink {
             self.starting = false;
             let empty = if queue > 80_000 { 0.72 } else { 0.88 };
             self.kbps = (fits * empty).max(FLOOR_KBPS as f64);
+            let (raised, at) = self.raised;
+            if now_us.saturating_sub(at) < 2 * base + 3_000_000 && self.kbps < raised * 0.65 {
+                (self.next_train_us, self.raised) = (now_us + PROBE_FOOLED_US, (0.0, 0));
+            }
             self.next_cut_us = now_us + base + 700_000;
             self.next_raise_us = now_us + base + 1_500_000;
             return;
@@ -170,13 +283,14 @@ impl FarLink {
             self.starting = false;
             self.full_at = self.kbps;
         }
-        let used = r.sent_kbps as f64 > self.kbps * 0.6;
-        if !used || filling || self.much_loss > 0 || now_us < self.next_raise_us {
+        self.used = r.sent_kbps as f64 > self.kbps * 0.6;
+        if !self.used || filling || self.much_loss > 0 || now_us < self.next_raise_us {
             return;
         }
         let step = if self.starting {
             1.17
-        } else if self.kbps < self.full_at * 0.8 {
+        } else if self.kbps < self.full_at * 0.8 || self.kbps > self.full_at * 1.5 {
+            // (Far beyond: it carries more than it did then. A little beyond may be the brink.)
             1.1
         } else {
             1.03
@@ -246,6 +360,7 @@ mod tests {
                 expected,
                 missing: (expected as f64 * (loss + dropped)) as u32,
                 sent_kbps: sent as u32,
+                now_kbps: sent as u32,
             };
             far.on_report(&std::mem::replace(&mut late, r), (i as u64 + 1) * 500_000);
             rates.push(far.kbps() as f64 / 1000.0);
@@ -285,9 +400,92 @@ mod tests {
     fn a_still_screen_proves_nothing() {
         let mut far = FarLink::new(50_000, 50_000, 0);
         for i in 1..40 {
-            far.on_report(&Report { rtt_min_us: 50_000, rtt_p95_us: 55_000, expected: 30, missing: 0, sent_kbps: 300 }, i * 500_000);
+            // Now and then the pings take longer, as on Wi-Fi.
+            let late = if i % 3 == 0 { 20_000 } else { 0 };
+            let r = Report { rtt_min_us: 50_000 + late, rtt_p95_us: 55_000 + 2 * late, expected: 10, sent_kbps: 300, now_kbps: 300, ..Default::default() };
+            far.on_report(&r, i * 500_000);
         }
         assert_eq!(far.kbps(), START_KBPS);
+    }
+
+    #[test]
+    fn a_ping_behind_a_frame_is_no_queue() {
+        let mut far = FarLink::new(50_000, 50_000, 0);
+        for i in 1..80u64 {
+            let late = if i % 4 == 0 { 6_000 } else { 0 };
+            let kbps = far.kbps();
+            let r = Report { rtt_min_us: 50_000 + late, rtt_p95_us: 70_000, expected: 500, missing: 5, sent_kbps: kbps, now_kbps: kbps };
+            far.on_report(&r, i * 500_000);
+        }
+        assert_eq!(far.kbps(), 50_000);
+        // The picture stops while a queue empties: not all of the bitrate is gone with it.
+        let r = Report { rtt_min_us: 90_000, rtt_p95_us: 110_000, expected: 500, missing: 5, sent_kbps: 26_000, now_kbps: 100 };
+        far.on_report(&r, 40_000_000);
+        assert!(far.kbps() > 30_000, "{}", far.kbps());
+    }
+
+    /// A train as `probe` asked for, over a link of `mbit`.
+    fn train((id, kbps): (u32, u32), mbit: f64) -> Train {
+        let count = 60;
+        let bytes = (count - 1) * 1200;
+        Train { id, got: count, count, bytes, span_us: (bytes as f64 * 8.0 / mbit.min(kbps as f64 / 1000.0)) as u32 }
+    }
+
+    #[test]
+    fn trains_of_packets_find_it_without_a_picture() {
+        // Two round trips to all that was asked for.
+        let mut far = FarLink::new(40_000, 50_000, 0);
+        for i in 0..2 {
+            let kbps = far.probe(i * 60_000).expect("a train");
+            assert_eq!(far.probe(i * 60_000 + 1), None, "one at a time");
+            far.on_train(&train(kbps, 200.0), i * 60_000 + 50_000);
+        }
+        assert_eq!((far.kbps(), far.probe(200_000)), (40_000, None));
+
+        // A narrow link: what it carries, less some.
+        let mut far = FarLink::new(40_000, 50_000, 0);
+        let kbps = far.probe(0).unwrap();
+        far.on_train(&train(kbps, 15.0), 50_000);
+        assert!((11_000..14_000).contains(&far.kbps()), "{}", far.kbps());
+        // It got wider: found while the screen is still.
+        let at = 50_000 + PROBE_EVERY_US;
+        let kbps = far.probe(at).unwrap();
+        far.on_train(&train(kbps, 100.0), at + 50_000);
+        assert!(far.kbps() > 20_000, "{}", far.kbps());
+        // Narrow again: not at the first train that says so.
+        let was = far.kbps();
+        let at = at + 50_000 + PROBE_EVERY_US;
+        let kbps = far.probe(at).unwrap();
+        far.on_train(&train(kbps, 5.0), at + 50_000);
+        assert_eq!(far.kbps(), was);
+        let kbps = far.probe(at + 1_100_000).unwrap();
+        far.on_train(&train(kbps, 5.0), at + 1_150_000);
+        assert!(far.kbps() < 5_000, "{}", far.kbps());
+        // Too much of it lost: says nothing.
+        let mut far = FarLink::new(40_000, 50_000, 0);
+        let kbps = far.probe(0).unwrap();
+        far.on_train(&Train { got: 30, ..train(kbps, 200.0) }, 50_000);
+        assert_eq!(far.kbps(), START_KBPS);
+    }
+
+    #[test]
+    fn a_link_that_lets_bursts_through_is_not_believed_again() {
+        let mut far = FarLink::new(40_000, 50_000, 0);
+        let kbps = far.probe(0).unwrap();
+        far.on_train(&train(kbps, 200.0), 50_000);
+        let raised = far.kbps();
+        // The picture then fills it.
+        for i in 1..=6u64 {
+            let queue = i * 40_000;
+            let r = Report { rtt_min_us: 50_000 + queue, rtt_p95_us: 60_000 + queue, expected: 700, missing: 0, sent_kbps: raised, now_kbps: raised };
+            far.on_report(&r, i * 500_000);
+        }
+        assert!(far.kbps() < raised);
+        let still = Report { rtt_min_us: 50_000, rtt_p95_us: 52_000, ..Default::default() };
+        for i in 7..100 {
+            far.on_report(&still, i * 500_000);
+            assert_eq!(far.probe(i * 500_000), None, "{i}");
+        }
     }
 
     #[test]
