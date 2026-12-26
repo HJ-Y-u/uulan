@@ -27,6 +27,9 @@ pub struct UdpSocket {
     send_waker: AtomicWaker,
     /// Set to true, when an error occurred, that means we need to rebind the socket.
     is_broken: AtomicBool,
+    /// uulan: see `set_detour`.
+    detours: RwLock<Vec<(SocketAddr, Arc<dyn Detour>)>>,
+    detoured: AtomicBool,
 }
 
 /// UDP socket read/write buffer size (7MB). The value of 7MB is chosen as it
@@ -176,15 +179,17 @@ pub fn set_on_stun(f: fn(&[u8])) {
     let _ = ON_STUN.set(f);
 }
 
-/// uulan: is told where each packet of iroh's is about to go, while [`WATCH_SENDS`] is set.
-static ON_SEND: std::sync::OnceLock<fn(SocketAddr)> = std::sync::OnceLock::new();
-
-/// uulan: see [`set_on_send`].
-pub static WATCH_SENDS: AtomicBool = AtomicBool::new(false);
-
-/// uulan: sets it for this process, once.
-pub fn set_on_send(f: fn(SocketAddr)) {
-    let _ = ON_SEND.set(f);
+/// uulan: another way for the packets to and from one address than the socket itself.
+pub trait Detour: Send + Sync + std::fmt::Debug {
+    /// Like [`UdpSocket::poll_send_noq`].
+    fn poll_send(&self, cx: &mut Context, transmit: &Transmit<'_>) -> Poll<io::Result<()>>;
+    /// Like [`UdpSocket::poll_recv_noq`]; they are to come from that address.
+    fn poll_recv(
+        &self,
+        cx: &mut Context,
+        bufs: &mut [io::IoSliceMut<'_>],
+        meta: &mut [noq_udp::RecvMeta],
+    ) -> Poll<io::Result<usize>>;
 }
 
 fn is_stun(packet: &[u8]) -> bool {
@@ -234,12 +239,75 @@ impl UdpSocket {
     pub fn bind_with(addr: impl Into<SocketAddr>, opts: BindOptions) -> io::Result<Self> {
         let socket = SocketState::bind(addr.into(), opts.configure)?;
 
-        Ok(UdpSocket {
+        Ok(Self::new(socket))
+    }
+
+    fn new(socket: SocketState) -> Self {
+        UdpSocket {
             socket: RwLock::new(socket),
             recv_waker: AtomicWaker::default(),
             send_waker: AtomicWaker::default(),
             is_broken: AtomicBool::new(false),
-        })
+            detours: RwLock::default(),
+            detoured: AtomicBool::new(false),
+        }
+    }
+
+    /// uulan: one that is open already.
+    pub fn from_std(socket: std::net::UdpSocket) -> io::Result<Self> {
+        let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(SOCKET_BUFFER_SIZE);
+        let _ = socket2::SockRef::from(&socket).set_send_buffer_size(SOCKET_BUFFER_SIZE);
+        socket.set_nonblocking(true)?;
+        let socket = tokio::net::UdpSocket::from_std(socket)?;
+        let state = noq_udp::UdpSocketState::new((&socket).into())?;
+        let addr = socket.local_addr()?;
+        Ok(Self::new(SocketState::Connected { socket, state, addr, configure: None }))
+    }
+
+    /// uulan: from now on what goes to `addr`, and comes from there, takes this way, until
+    /// `end_detour` or the computer changes networks.
+    pub fn set_detour(&self, addr: SocketAddr, detour: Arc<dyn Detour>) {
+        let mut all = self.detours.write().unwrap();
+        all.retain(|(a, _)| *a != addr);
+        all.push((addr, detour));
+        self.detoured
+            .store(true, std::sync::atomic::Ordering::Release);
+        drop(all);
+        self.wake_all();
+    }
+
+    /// uulan: the usual way again, where it is this one.
+    pub fn end_detour(&self, detour: &Arc<dyn Detour>) {
+        let mut all = self.detours.write().unwrap();
+        all.retain(|(_, d)| !Arc::ptr_eq(d, detour));
+        self.detoured
+            .store(!all.is_empty(), std::sync::atomic::Ordering::Release);
+    }
+
+    fn detour(&self, to: SocketAddr) -> Option<Arc<dyn Detour>> {
+        if !self.detoured.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let to = SocketAddr::new(to.ip().to_canonical(), to.port());
+        let all = self.detours.read().unwrap();
+        all.iter().find(|(a, _)| *a == to).map(|(_, d)| d.clone())
+    }
+
+    fn poll_detours(
+        &self,
+        cx: &mut Context,
+        bufs: &mut [io::IoSliceMut<'_>],
+        meta: &mut [noq_udp::RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        if self.detoured.load(std::sync::atomic::Ordering::Acquire) {
+            for (_, d) in self.detours.read().unwrap().iter() {
+                // (One that fails just has nothing more.)
+                if let Poll::Ready(Ok(n)) = d.poll_recv(cx, bufs, meta) {
+                    return Poll::Ready(Ok(n));
+                }
+            }
+        }
+        Poll::Pending
     }
 
     /// Is the socket broken and needs a rebind?
@@ -265,6 +333,10 @@ impl UdpSocket {
 
             drop(guard);
         }
+        // uulan: they were of the network before.
+        self.detours.write().unwrap().clear();
+        self.detoured
+            .store(false, std::sync::atomic::Ordering::Release);
 
         // wakeup
         self.wake_all();
@@ -574,6 +646,10 @@ impl UdpSocket {
         bufs: &mut [io::IoSliceMut<'_>],
         meta: &mut [noq_udp::RecvMeta],
     ) -> Poll<io::Result<usize>> {
+        // uulan: first, or a busy socket would leave them no turn. (They register `cx`, too.)
+        if let Poll::Ready(n) = self.poll_detours(cx, bufs, meta) {
+            return Poll::Ready(n);
+        }
         loop {
             if let Err(err) = self.maybe_rebind() {
                 return Poll::Ready(Err(err));
@@ -1171,11 +1247,9 @@ impl UdpSender {
         transmit: &noq_udp::Transmit,
         cx: &mut Context,
     ) -> Poll<io::Result<()>> {
-        // uulan: see `set_on_send`.
-        if WATCH_SENDS.load(std::sync::atomic::Ordering::Relaxed) {
-            if let Some(f) = ON_SEND.get() {
-                f(transmit.destination);
-            }
+        // uulan: see `set_detour`.
+        if let Some(d) = self.socket.detour(transmit.destination) {
+            return d.poll_send(cx, transmit);
         }
         let mut this = self.project();
         loop {

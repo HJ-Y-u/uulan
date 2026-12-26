@@ -19,14 +19,31 @@ pub fn use_it() {
     });
 }
 
-/// An IPv4 socket of one's own there.
-pub fn socket() -> io::Result<UdpSocket> {
-    let s = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-    s.set_nonblocking(true)?;
-    if let Some(card) = index() {
-        bind(&SockRef::from(&s), IpFamily::V4, card)?;
+/// IPv4 sockets of one's own there, up to `n` of them.
+pub fn sockets(n: usize) -> Vec<tokio::net::UdpSocket> {
+    let card = index();
+    let one = |_| {
+        let s = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        s.set_nonblocking(true)?;
+        if let Some(card) = card {
+            bind(&SockRef::from(&s), IpFamily::V4, card)?;
+        }
+        tokio::net::UdpSocket::from_std(s)
+    };
+    more_files();
+    (0..n).map_while(|i| one(i).ok()).collect()
+}
+
+/// A Mac app may only have 256 open, sockets included, unless it asks for more.
+fn more_files() {
+    #[cfg(unix)]
+    unsafe {
+        let mut l: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) == 0 && l.rlim_cur < 1024 {
+            l.rlim_cur = l.rlim_max.min(1024);
+            libc::setrlimit(libc::RLIMIT_NOFILE, &l);
+        }
     }
-    Ok(s)
 }
 
 /// (`NETWORK` says which.)

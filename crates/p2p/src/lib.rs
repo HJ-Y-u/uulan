@@ -11,6 +11,7 @@
 mod card;
 mod names;
 mod ports;
+mod punch;
 mod stun;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -27,18 +28,17 @@ use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 use tokio::runtime::Runtime;
 use tokio::sync::{oneshot, OnceCell};
+use tokio::task::{JoinHandle, JoinSet};
 
 /// The control connection and the packets.
 const SESSION: &[u8] = b"uulan/session/1";
 /// File connections, apart: they are to leave room for the picture, which paces itself.
 const FILES: &[u8] = b"uulan/files/1";
 
-/// How long the two may take to find a straight way.
-const FIND: Duration = Duration::from_secs(12);
-/// After all was done for that where one end's ports change: a way that isn't found soon isn't found at
-/// all, but with a new port here there is another chance.
-const TRY: Duration = Duration::from_secs(3);
-const TRIES: usize = 3;
+/// How long the two may take to meet at the server: packets to one abroad get lost a lot.
+const MEET: Duration = Duration::from_secs(20);
+/// And then to find a straight way.
+const FIND: Duration = Duration::from_secs(25);
 /// How long a connection lasts without one (a computer changing networks).
 const LOST: Duration = Duration::from_secs(3);
 /// Connections a host has at a time; whoever makes them hasn't said the password yet.
@@ -261,35 +261,22 @@ async fn until_straight(c: &Connection, within: Duration) -> Option<SocketAddr> 
     None
 }
 
-/// Waits for a straight way, and helps where ports change (see `ports`): `here`, or at the other end
-/// (`change` tells then). `again`: there is another try.
-async fn look(ep: &Endpoint, c: &Connection, here: Option<&mut ports::Changing>, change: &AtomicBool, within: Duration, again: bool) -> Option<SocketAddr> {
-    let help = async {
-        match here {
-            Some(here) => {
-                if ports::tell(ep, c, here).await.is_err() && again {
-                    return;
-                }
-            }
-            None => {
-                if ports::open(ep, c, change).await.is_err() {
-                    std::future::pending().await
-                }
-            }
-        }
-        if !again {
-            std::future::pending().await
-        }
-        tokio::time::sleep(TRY).await
-    };
+/// How the network here is: found out while the two meet.
+fn how_it_is(ep: &Endpoint) -> JoinHandle<ports::Net> {
+    let ep = ep.clone();
+    tokio::spawn(async move { ports::here(&ep).await })
+}
+
+/// Waits for a straight way, and looks for one where iroh can't (see `punch`). `net`: how the network
+/// here is. Err: how the networks are.
+async fn look(ep: &Endpoint, c: &Connection, viewer: bool, net: JoinHandle<ports::Net>) -> Result<(SocketAddr, punch::Keep), String> {
+    let (hole, how) = (Mutex::default(), Mutex::default());
     let there = tokio::select! {
-        there = until_straight(c, within) => there?,
-        () = help => return None,
+        there = until_straight(c, FIND) => there,
+        // (Without IPv4 it's all iroh's.)
+        Ok(()) = punch::through(ep, c, viewer, net, &hole, &how) => straight(c),
     };
-    if change.load(Relaxed) {
-        ports::through(there);
-    }
-    Some(there)
+    there.map(punch::keep).ok_or_else(|| how.into_inner().unwrap())
 }
 
 /// Whether the connection goes straight there, looked at all the time; closes it when that is over.
@@ -416,15 +403,6 @@ impl Drop for Door {
     }
 }
 
-/// For the log.
-fn whose(here: bool, there: bool) -> &'static str {
-    match (here, there) {
-        (true, _) => " (ports change here)",
-        (_, true) => " (ports change there)",
-        _ => "",
-    }
-}
-
 async fn let_in(ep: &Endpoint, i: Incoming, inside: &Arc<dyn Inside>) -> Result<()> {
     // (What iroh's servers answer too late looks like someone new.)
     let Some(first) = i.decrypt() else {
@@ -434,15 +412,22 @@ async fn let_in(ep: &Endpoint, i: Incoming, inside: &Arc<dyn Inside>) -> Result<
     let files = first.alpns().is_some_and(|mut a| a.any(|a| a.is_ok_and(|a| a == FILES)));
     let alpn = if files { FILES } else { SESSION };
     let config = ep.create_server_config_builder(vec![alpn.to_vec()]).set_transport_config(transport(alpn)).build();
+    let net = (!files).then(|| how_it_is(ep));
+    // (A viewer tries several times at once.)
+    let Ok(c) = tokio::time::timeout(MEET, i.accept_with(Arc::new(config))?).await.context("no handshake")? else { return Ok(()) };
     // (For files there is a way already.)
-    let here = async { if files { None } else { ports::here(ep).await } };
-    let (mut here, c) = tokio::join!(here, tokio::time::timeout(FIND, i.accept_with(Arc::new(config))?));
-    let (c, change) = (c.context("no handshake")??, AtomicBool::new(false));
-    let Some(viewer) = look(ep, &c, here.as_mut(), &change, FIND, false).await else {
-        c.close(1u32.into(), b"no straight way");
-        bail!("no straight way to a viewer{}", whose(here.is_some(), change.into_inner()));
+    let found = match net {
+        None => until_straight(&c, LOST).await.map(punch::keep).ok_or_else(String::new),
+        Some(net) => look(ep, &c, false, net).await,
     };
-    drop(here);
+    let (viewer, _keep) = match found {
+        Ok(found) => found,
+        Err(how) => {
+            c.close(1u32.into(), b"no straight way");
+            anyhow::ensure!(how.is_empty(), "no straight way to a viewer: {how}");
+            return Ok(());
+        }
+    };
     let ok = watch(c.clone());
     let (tcp, media) = inside.ports();
     let packets = (!files).then(|| tokio::spawn(packets_in(c.clone(), ok, media)));
@@ -466,7 +451,7 @@ async fn let_in(ep: &Endpoint, i: Incoming, inside: &Arc<dyn Inside>) -> Result<
 /// The viewer's packets, to the host's UDP port from a socket of their own for each of the viewer's.
 async fn packets_in(c: Connection, ok: Arc<AtomicBool>, port: u16) -> Result<()> {
     let mut socks: HashMap<u8, Arc<UdpSocket>> = HashMap::new();
-    let mut back = tokio::task::JoinSet::new();
+    let mut back = JoinSet::new();
     loop {
         let d = c.read_datagram().await?;
         let Some((&k, body)) = d.split_first() else { continue };
@@ -505,37 +490,23 @@ impl Way {
         if let Ok(url) = server.parse::<RelayUrl>() {
             to = to.with_relay_url(url);
         }
-        let meet = Meet::new(server)?;
-        Way::to(to, viewer(meet.clone()), Some(meet))
+        Way::to(to, viewer(Meet::new(server)?))
     }
 
-    /// `again`: where another endpoint may be made, for another try.
-    fn to(to: EndpointAddr, from: impl Future<Output = Result<Own>>, again: Option<Meet>) -> Result<Way> {
+    fn to(to: EndpointAddr, from: impl Future<Output = Result<Own>>) -> Result<Way> {
         let t0 = Instant::now();
         let (end, ended) = oneshot::channel::<()>();
         runtime().block_on(async {
-            let mut own = from.await?;
-            let mut tries = 1;
-            let (c, there) = loop {
-                let (mut here, c) = tokio::join!(ports::here(&own.ep), tokio::time::timeout(FIND, own.ep.connect(to.clone(), SESSION)));
-                // (It was there the first time.)
-                let not = if tries == 1 { NoWay::NotThere } else { NoWay::NotStraight };
-                let (c, change) = (c.context(not)?.context(not)?, AtomicBool::new(false));
-                let more = again.as_ref().filter(|_| tries < TRIES);
-                if let Some(there) = look(&own.ep, &c, here.as_mut(), &change, FIND, more.is_some()).await {
-                    break (c, there);
+            let own = from.await?;
+            let net = how_it_is(&own.ep);
+            let c = tokio::time::timeout(MEET, own.ep.connect(to.clone(), SESSION)).await;
+            let c = c.context(NoWay::NotThere)?.context(NoWay::NotThere)?;
+            let (there, keep) = match look(&own.ep, &c, true, net).await {
+                Ok(found) => found,
+                Err(how) => {
+                    c.close(1u32.into(), b"no straight way");
+                    bail!(anyhow!("after {:.1?}, {how}", t0.elapsed()).context(NoWay::NotStraight))
                 }
-                let change = change.into_inner();
-                c.close(1u32.into(), b"no straight way");
-                match more {
-                    Some(_) if here.as_ref().is_some_and(|h| h.stuck) => {}
-                    Some(meet) if here.is_some() || change => own = another(meet, own).await?,
-                    _ => {
-                        let whose = whose(here.is_some(), change);
-                        bail!(anyhow!("after {:.1?}, tries: {tries}{whose}", t0.elapsed()).context(NoWay::NotStraight))
-                    }
-                }
-                tries += 1;
             };
             let Own { ep, used } = own;
             let ok = watch(c.clone());
@@ -552,7 +523,7 @@ impl Way {
                 // (The session's last words are on their way.)
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 c.close(0u32.into(), b"");
-                drop(used);
+                drop((used, keep));
             });
             Ok(way)
         })
@@ -590,18 +561,6 @@ async fn viewer(meet: Meet) -> Result<Own> {
     all.push((meet.clone(), own.clone()));
     if cfg!(target_os = "android") {
         tokio::spawn(put_away(meet));
-    }
-    Ok(own)
-}
-
-/// One with another port, in place of `old`.
-async fn another(meet: &Meet, old: Own) -> Result<Own> {
-    let own = Own::new(meet, Straight::wanted()).await?;
-    if let Some((_, kept)) = OWN.lock().await.iter_mut().find(|(m, _)| m == meet) {
-        *kept = own.clone();
-    }
-    if Arc::strong_count(&old.used) == 1 {
-        tokio::spawn(async move { old.ep.close().await });
     }
     Ok(own)
 }
@@ -733,7 +692,7 @@ mod tests {
         std::thread::sleep(Duration::from_secs(4));
         assert!(door.address().1.starts_with("https://"));
         let t0 = Instant::now();
-        let way = Way::to(door.ep.addr(), Own::new(&Meet::Public, Straight::None), None);
+        let way = Way::to(door.ep.addr(), Own::new(&Meet::Public, Straight::None));
         let why = way.err().unwrap();
         println!("viewer: {why:#} after {:.1?}", t0.elapsed());
         assert_eq!(why.downcast_ref(), Some(&NoWay::NotStraight));
@@ -761,7 +720,7 @@ mod tests {
         // (There at once for whoever has it, and found a moment later.)
         runtime().block_on(door.ep.online());
         let to = EndpointAddr::new(id.parse().unwrap()).with_relay_url(server.parse().unwrap());
-        let way = Way::to(to, viewer(at), None).unwrap();
+        let way = Way::to(to, viewer(at)).unwrap();
         println!("a straight way after {:.1?}", way.took);
         let nobody = Way::find(&id_of([9; 32]), "").err().unwrap();
         println!("nobody: {nobody:#}");
@@ -804,7 +763,7 @@ mod tests {
         let door = Door::with([7; 32], host.clone(), Meet::Nowhere, Straight::Any).unwrap();
         let to = door.ep.addr();
         assert_eq!(door.address().0, id_of([7; 32]));
-        let way = Way::to(to, Own::new(&Meet::Nowhere, Straight::Any), None).unwrap();
+        let way = Way::to(to, Own::new(&Meet::Nowhere, Straight::Any)).unwrap();
         let mut b = [0u8; 2048];
 
         // The control connection, and one for files: the host knows whose they are.

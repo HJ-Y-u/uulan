@@ -1,309 +1,174 @@
-//! Networks that give a computer another public port for each place it sends to: what a server says of
-//! it is of no use to the other end then, whose router only lets in what it has sent to itself. (Many
-//! mobile carriers, and home lines that share an address.)
+//! What the network does to this computer's ports, as others see them. Behind a home router a socket
+//! has the same port for everybody. Many mobile carriers, and home lines that share an address, give it
+//! another one for each place it sends to: what a server says of it is of no use to the other end then.
 //!
-//! Where that was measured the ports aren't random: a place that is new gets the next one of a count,
-//! and one that was sent to before gets the ports from then again, in the same order, once they are
-//! idle. So the end behind such a network tells the other one where its count is, before iroh sends
-//! there and again right after, and that one opens its router for the ports around it and for those of
-//! earlier times. iroh, trying all the while, gets through as soon as the right one is open.
+//! These may be any. But often a line has a few blocks of ports of its own, mostly 256 each, and gets
+//! the next one there: about 1800 in all were seen. (So they mustn't be used up: whoever asks for many
+//! leaves the line without. A place that was sent to before may get ports from then again.)
 
 use crate::{card, stun};
-use anyhow::{bail, Context, Result};
-use iroh::endpoint::Connection;
 use iroh::Endpoint;
-use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::ops::RangeInclusive;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Mutex, Once};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
-use tokio::sync::{futures::Notified, Notify};
 use tokio::task::JoinSet;
-use tokio::time::{sleep, timeout};
+use tokio::time::sleep;
 
-/// Asked for the count, at most, and how long after one another.
-const QUESTIONS: usize = 24;
+/// Sockets that ask, beside the first, and how long after one another.
+const QUESTIONS: usize = 8;
 const APART: Duration = Duration::from_millis(10);
-/// As many more at most, sooner after one another, where ports of earlier times come first.
-const OLD: usize = 200;
-/// How many ports are opened before the count and after it. (Others behind the same address use some, too.)
-const BEFORE: u16 = 64;
-const AFTER: u16 = 160;
-/// iroh sends to the other end much sooner than that, unless what they arrange got stuck at the server.
-const STUCK: Duration = Duration::from_secs(5);
-/// How many counts and ports of others are remembered.
-const COUNTS: usize = 3;
-const PORTS: usize = 32;
-/// iroh's servers listen here.
-const SERVER: u16 = 7842;
+/// Ports are given out in blocks of so many (or twice that, and so on).
+pub const BLOCK: u16 = 256;
+/// The other end is told of so many blocks, and of those from earlier times too.
+pub const BLOCKS: usize = 16;
+const EARLIER: Duration = Duration::from_secs(600);
+/// Nothing is asked again so soon.
+const SAME: Duration = Duration::from_secs(2);
 
-/// A STUN message that wants no answer: nobody takes notice of it.
-const NOTHING: [u8; 20] = {
-    let mut m = [0; 20];
-    m[1] = 0x11;
-    (m[4], m[5], m[6], m[7]) = (0x21, 0x12, 0xA4, 0x42);
-    m
-};
-
-// ---- the end whose ports change ----
-
-/// It, for one connection.
-pub struct Changing {
-    /// As before iroh's first packet to the other end; None: it couldn't be told.
-    count: Option<SocketAddr>,
-    /// That one is sent.
-    sent: Pin<Box<Notified<'static>>>,
-    /// It never was.
-    pub stuck: bool,
-    _watched: Watched,
+pub enum Net {
+    /// This socket is seen as that by everybody (as several, where the network has several addresses).
+    Fixed(UdpSocket, Vec<SocketAddr>),
+    /// A port for each place, from a few blocks: the last one counted, then the highest of each block.
+    Counts(Vec<SocketAddr>),
+    /// A port for each place, somewhere in there.
+    Any(IpAddr, RangeInclusive<u16>),
+    /// Nobody answered: it lets no UDP through, or there is none.
+    Silent,
 }
 
-/// None: this network leaves a computer its port.
-pub async fn here(ep: &Endpoint) -> Option<Changing> {
-    if !stun::ports_change().await {
-        return None;
+/// How it is now. (Networks of several lines may answer differently each time.)
+pub async fn here(ep: &Endpoint) -> Net {
+    /// Where ports change: what was seen, and when.
+    static SEEN: tokio::sync::Mutex<Vec<(Instant, SocketAddr)>> = tokio::sync::Mutex::const_new(Vec::new());
+    let mut before = SEEN.lock().await;
+    before.retain(|(when, _)| when.elapsed() < EARLIER);
+    if before.last().is_some_and(|(when, _)| when.elapsed() < SAME) {
+        return judge(&before.iter().map(|(_, a)| *a).collect::<Vec<_>>(), QUESTIONS);
     }
-    let (_watched, sent) = (Watched::new(), Box::pin(SENT.notified()));
-    Some(Changing { count: count(ep).await, sent, stuck: false, _watched })
-}
-
-/// The STUN servers' answers so far, with who gave them.
-static SEEN: Mutex<Vec<(SocketAddr, SocketAddr)>> = Mutex::new(Vec::new());
-
-/// This computer's public address, with the last port that its network gave out.
-async fn count(ep: &Endpoint) -> Option<SocketAddr> {
     let servers = stun::servers(ep).await;
-    let seen = SEEN.lock().unwrap().clone();
-    // The ports seen before come first again; what counts is behind them.
-    let mut whom: Vec<_> = seen.iter().map(|(s, _)| *s).filter(|s| servers.contains(s)).take(OLD).collect();
-    let old = whom.len();
-    // (In no order: the ports from before this program started would look like counting, too.)
-    let mut any = [0; QUESTIONS];
-    getrandom::fill(&mut any).ok()?;
-    whom.extend(any.iter().filter_map(|&n| servers.get(n as usize % servers.len().max(1))));
-
-    let (mut all, mut new, mut asked) = (JoinSet::new(), BTreeMap::new(), 0);
-    let mut whom = whom.into_iter();
-    loop {
-        if let Some(server) = whom.next() {
-            let (s, i) = (UdpSocket::from_std(card::socket().ok()?).ok()?, asked);
-            all.spawn(async move { (i, server, stun::asked_from(&s, server).await) });
-            asked += 1;
-        }
-        let pause = sleep(if asked < old { APART / 5 } else { APART });
-        tokio::pin!(pause);
-        loop {
-            // (They aren't waited for one by one: some servers don't answer.)
-            let answer = tokio::select! {
-                Some(a) = all.join_next() => a,
-                () = &mut pause, if whom.len() > 0 => break,
-                else => return None,
-            };
-            let Ok((i, server, Some(at))) = answer else { continue };
-            if !seen.contains(&(server, at)) {
-                remember(server, at);
-                new.insert(i, at);
-                if let Some(count) = counting(&new, asked) {
-                    return Some(count);
-                }
-            }
-        }
-    }
-}
-
-fn remember(server: SocketAddr, at: SocketAddr) {
-    let mut seen = SEEN.lock().unwrap();
-    // (With another address, it is another network.)
-    seen.retain(|(_, a)| a.ip() == at.ip());
-    if seen.len() == 2 * OLD {
-        seen.remove(0);
-    }
-    seen.push((server, at));
-}
-
-/// Whether the last three `new` answers (by when their questions were sent) count up; then, how far it
-/// is after all that were `asked`.
-fn counting(new: &BTreeMap<usize, SocketAddr>, asked: usize) -> Option<SocketAddr> {
-    let last: Vec<_> = new.iter().rev().take(3).collect();
-    let up = last.windows(2).all(|w| {
-        let ((i, b), (j, a)) = (w[0], w[1]);
-        // (Something else on the network may have taken one or two in between.)
-        a.ip() == b.ip() && (1..=i - j + 2).contains(&(b.port().wrapping_sub(a.port()) as usize))
-    });
-    let (i, at) = last.first().filter(|_| up && last.len() == 3)?;
-    Some(SocketAddr::new(at.ip(), at.port().checked_add((asked - 1 - *i) as u16)?))
-}
-
-/// While it lasts, `SENT` tells of iroh's packets.
-struct Watched(());
-
-/// How many there are, and where packets went meanwhile.
-static NOW: Mutex<(usize, Vec<SocketAddr>)> = Mutex::new((0, Vec::new()));
-/// One went to a new place.
-static SENT: Notify = Notify::const_new();
-
-impl Watched {
-    fn new() -> Watched {
-        static ONCE: Once = Once::new();
-        ONCE.call_once(|| netwatch::set_on_send(about_to_send));
-        NOW.lock().unwrap().0 += 1;
-        netwatch::WATCH_SENDS.store(true, Relaxed);
-        Watched(())
-    }
-}
-
-impl Drop for Watched {
-    fn drop(&mut self) {
-        let mut now = NOW.lock().unwrap();
-        now.0 -= 1;
-        if now.0 == 0 {
-            netwatch::WATCH_SENDS.store(false, Relaxed);
-            now.1.clear();
-        }
-    }
-}
-
-fn about_to_send(to: SocketAddr) {
-    let to = SocketAddr::new(to.ip().to_canonical(), to.port());
-    if !stun::public(&to) || to.port() == SERVER {
-        return;
-    }
-    let been = &mut NOW.lock().unwrap().1;
-    if !been.contains(&to) {
-        been.push(to);
-        SENT.notify_waiters();
-    }
-}
-
-/// Tells the other end where the count is. (By way of the server: there is no other yet.)
-pub async fn tell(ep: &Endpoint, c: &Connection, here: &mut Changing) -> Result<()> {
-    say(c, here.count).await?;
-    here.stuck = timeout(STUCK, here.sent.as_mut()).await.is_err();
-    if here.stuck {
-        bail!("nothing sent");
-    }
-    sleep(Duration::from_millis(10)).await;
-    // The port that iroh's packet got is right before this one.
-    say(c, count(ep).await).await
-}
-
-async fn say(c: &Connection, count: Option<SocketAddr>) -> Result<()> {
-    let mut tx = c.open_uni().await?;
-    tx.write_all(&message(count)).await?;
-    Ok(tx.finish()?)
-}
-
-// ---- the other end ----
-
-/// Where others' ports were, the latest last: the counts they told, and what they came through with.
-static THEIRS: Mutex<Vec<(IpAddr, RangeInclusive<u16>)>> = Mutex::new(Vec::new());
-
-/// Opens this end's router where the other end says that its count is. `change`: it says so.
-pub async fn open(ep: &Endpoint, c: &Connection, change: &AtomicBool) -> Result<()> {
-    let from = ep.bound_sockets().into_iter().find(|a| a.is_ipv4()).and_then(netwatch::socket_on).context("no IPv4")?;
+    let mut first = Vec::new();
+    // (One answer tells nothing.)
     for _ in 0..2 {
-        let told = read(&c.accept_uni().await?.read_to_end(64).await?);
-        change.store(true, Relaxed);
-        let Some(count) = told else { continue };
-        let ports = {
-            let all = &mut THEIRS.lock().unwrap();
-            all.push((count.ip(), count.port().saturating_sub(BEFORE).max(1024)..=count.port().saturating_add(AFTER)));
-            forget(all);
-            all.iter().rev().filter(|(ip, _)| *ip == count.ip()).flat_map(|(_, p)| p.clone()).collect::<Vec<_>>()
-        };
-        // (Twice: some may get lost.)
-        for (n, port) in ports.iter().chain(&ports).enumerate() {
-            let _ = from.send_to(&NOTHING, (count.ip(), *port).into()).await;
-            if n % 8 == 0 {
-                sleep(Duration::from_millis(1)).await;
-            }
+        let Some(s) = card::sockets(1).pop() else { return Net::Silent };
+        first = stun::seen_as(&s, &servers, 2).await;
+        let mut seen = first.clone();
+        seen.sort();
+        seen.dedup();
+        // (The same address with two ports.)
+        if seen.windows(2).any(|w| w[0].ip() == w[1].ip()) {
+            break;
+        }
+        if first.len() > 1 {
+            return Net::Fixed(s, seen);
         }
     }
-    Ok(())
-}
-
-/// The other end, whose ports change, came through from there.
-pub fn through(there: SocketAddr) {
-    let all = &mut THEIRS.lock().unwrap();
-    let one = (there.ip(), there.port()..=there.port());
-    all.retain(|(ip, p)| *ip != one.0 || !p.contains(&there.port()));
-    all.push(one);
-    forget(all);
-}
-
-/// Keeps the latest ones.
-fn forget(all: &mut Vec<(IpAddr, RangeInclusive<u16>)>) {
-    let (mut counts, mut ports) = (0, 0);
-    let mut keep = Vec::new();
-    for (_, p) in all.iter().rev() {
-        let (n, most) = if p.start() == p.end() { (&mut ports, PORTS) } else { (&mut counts, COUNTS) };
-        *n += 1;
-        keep.push(*n <= most);
+    if first.is_empty() {
+        return Net::Silent;
     }
-    all.retain(|_| keep.pop() == Some(true));
+    let now = more(&servers).await;
+    before.extend(first.iter().chain(&now).map(|a| (Instant::now(), *a)));
+    judge(&before.iter().map(|(_, a)| *a).collect::<Vec<_>>(), now.len())
 }
 
-/// u8 1, then if the count is known the IPv4 address and u16 the port (big-endian); more may follow
-/// one day.
-fn message(count: Option<SocketAddr>) -> Vec<u8> {
-    let mut m = vec![1];
-    if let Some(SocketAddr::V4(a)) = count {
-        m.extend(a.ip().octets());
-        m.extend(a.port().to_be_bytes());
+/// What several new sockets are seen as, in the order they asked.
+async fn more(servers: &[SocketAddr]) -> Vec<SocketAddr> {
+    let mut all = JoinSet::new();
+    for ((i, s), server) in card::sockets(QUESTIONS).into_iter().enumerate().zip(servers.iter().copied().cycle()) {
+        all.spawn(async move {
+            sleep(APART * i as u32).await;
+            (i, stun::asked_from(&s, server).await)
+        });
     }
-    m
+    let mut seen: Vec<_> = all.join_all().await.into_iter().filter_map(|(i, at)| Some((i, at?))).collect();
+    seen.sort();
+    seen.into_iter().map(|(_, at)| at).collect()
 }
 
-fn read(message: &[u8]) -> Option<SocketAddr> {
-    let &[1, a, b, c, d, p0, p1, ..] = message else { return None };
-    let count = SocketAddr::from((Ipv4Addr::new(a, b, c, d), u16::from_be_bytes([p0, p1])));
-    (stun::public(&count) && count.port() >= 1024).then_some(count)
+fn block(a: &SocketAddr) -> u16 {
+    a.port() / BLOCK
+}
+
+/// `seen`: in the order they were given out, the last `now` of them just now.
+fn judge(seen: &[SocketAddr], now: usize) -> Net {
+    let Some(last) = seen.last() else { return Net::Silent };
+    let now: Vec<_> = seen[seen.len().saturating_sub(now)..].iter().filter(|a| a.ip() == last.ip()).copied().collect();
+    let seen: Vec<_> = seen.iter().filter(|a| a.ip() == last.ip()).copied().collect();
+    // The longest count in there. (Something else on the network may have taken one or two in between.)
+    let count = |i: usize| {
+        let next = |(n, at): (usize, SocketAddr), b: &SocketAddr| match b.port().wrapping_sub(at.port()) {
+            1..=3 => (n + 1, *b),
+            _ => (n, at),
+        };
+        now[i + 1..].iter().fold((1, now[i]), next)
+    };
+    let (long, counted) = (0..now.len()).map(count).max_by_key(|(n, _)| *n).unwrap_or((0, *last));
+    let highest = |mut all: Vec<SocketAddr>, a: &SocketAddr| {
+        match all.iter_mut().find(|b| block(b) == block(a)) {
+            Some(b) => *b = *a.max(b),
+            None => all.push(*a),
+        }
+        all
+    };
+    let mut blocks = seen.iter().rev().fold(Vec::new(), highest);
+    if long >= 3 || (seen.len() >= 4 && blocks.len() * 2 <= seen.len()) {
+        blocks.insert(0, counted);
+        blocks.truncate(BLOCKS);
+        return Net::Counts(blocks);
+    }
+    let (min, max) = seen.iter().fold((u16::MAX, 0), |(min, max), a| (min.min(a.port()), max.max(a.port())));
+    let more = (max - min) / 8 + BLOCK;
+    let all = seen.len() < 6 || max - min > u16::MAX / 2;
+    Net::Any(last.ip(), if all { 1024..=u16::MAX } else { min.saturating_sub(more).max(1024)..=max.saturating_add(more) })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn at(s: &str) -> SocketAddr {
-        s.parse().unwrap()
+    fn at(port: &u16) -> SocketAddr {
+        SocketAddr::from(([203, 0, 113, 5], *port))
+    }
+
+    fn judged(ports: &[u16]) -> Net {
+        judge(&ports.iter().map(at).collect::<Vec<_>>(), 12)
     }
 
     #[test]
-    fn the_count_told() {
-        let count = at("203.0.113.5:27248");
-        let m = message(Some(count));
-        assert_eq!(read(&m), Some(count));
-        assert_eq!(read(&[&m[..], b"more"].concat()), Some(count));
-        assert!((0..m.len()).all(|n| read(&m[..n]).is_none()));
-        assert_eq!(read(&message(None)), None);
-        // Nobody is sent to somewhere at home, or to a service.
-        for no in ["192.168.0.1:27248", "127.0.0.1:27248", "203.0.113.5:53"] {
-            assert_eq!(read(&message(Some(at(no)))), None, "{no}");
-        }
-    }
-
-    #[test]
-    fn counting_up() {
-        let count = |ports: &[(usize, u16)], asked| {
-            let new = ports.iter().map(|&(i, p)| (i, SocketAddr::new(at("203.0.113.5:1").ip(), p))).collect();
-            counting(&new, asked).map(|a| a.port())
+    fn blocks_of_ports() {
+        let counts = |ports: &[u16]| match judged(ports) {
+            Net::Counts(seen) => seen.iter().map(|a| a.port()).collect::<Vec<_>>(),
+            _ => vec![],
         };
-        // One server doesn't answer; two are still on their way.
-        assert_eq!(count(&[(1, 23493), (2, 23301), (4, 23303), (5, 23304)], 8), Some(23306));
-        assert_eq!(count(&[(0, 23296), (1, 23493), (2, 23297)], 5), None);
-        assert_eq!(count(&[(0, 7404), (1, 7405), (2, 7268)], 3), None);
-        assert_eq!(count(&[(0, 7404), (1, 7405), (2, 7405)], 3), None);
-        assert_eq!(count(&[(0, 7404), (1, 7405)], 2), None);
+        // As a carrier gave them out: some of them again, the others counted.
+        let real = [7184, 30200, 23742, 30055, 30064, 30201, 30202, 30135, 23463, 30203, 30205, 30206];
+        assert_eq!(counts(&real), [30206, 30206, 23463, 23742, 7184]);
+        // Nothing but counted ones; any of one block.
+        assert_eq!(counts(&[20000, 20001, 20002, 20003]), [20003, 20003]);
+        assert_eq!(counts(&[5200, 5130, 5350, 5190, 5290, 5140])[1..], [5350]);
+        assert!(counts(&[60000, 2000, 31000, 45000, 12000, 27000]).is_empty());
     }
 
     #[test]
-    fn the_latest_are_remembered() {
-        let ip = at("203.0.113.5:1").ip();
-        let mut all: Vec<_> = (0..40).map(|p| (ip, 2000 + p..=2000 + p)).chain((0..5).map(|n| (ip, 3000 + n..=3200))).collect();
-        forget(&mut all);
-        assert_eq!((all.len(), all[0].1.clone(), all[PORTS].1.clone()), (PORTS + COUNTS, 2008..=2008, 3002..=3200));
+    fn any_ports() {
+        let any = |ports: &[u16]| match judged(ports) {
+            Net::Any(_, r) => r,
+            _ => 0..=0,
+        };
+        assert_eq!(any(&[60000, 2000, 31000, 45000, 12000, 27000]), 1024..=u16::MAX);
+        assert_eq!(any(&[20480, 22991, 21700, 24555, 23900, 20910]), 19715..=25320);
+        // Too few to tell.
+        assert_eq!(any(&[7000, 7100]), 1024..=u16::MAX);
+    }
+
+    #[test]
+    fn blocks_from_before() {
+        // Few answers: with those from before, it's clear. The count is of now.
+        let seen = [7000, 7001, 7002, 7003, 30000, 23771, 30064, 7205, 30135, 30149];
+        let Net::Counts(all) = judge(&seen.map(|p| at(&p)), 5) else { panic!() };
+        assert_eq!(all[1..], [30149, 7205, 23771, 7003].map(|p| at(&p)));
+        // Another network.
+        let there = SocketAddr::from(([198, 51, 100, 7], 5000));
+        assert!(matches!(judge(&[at(&7000), at(&7001), at(&7002), there], 1), Net::Any(ip, _) if ip == there.ip()));
     }
 }
