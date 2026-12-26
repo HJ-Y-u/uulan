@@ -34,6 +34,11 @@ pub fn sockets(n: usize) -> Vec<tokio::net::UdpSocket> {
     (0..n).map_while(|i| one(i).ok()).collect()
 }
 
+/// That IPv4 socket, too.
+pub fn keep_to(s: &SockRef<'_>) -> io::Result<()> {
+    index().map_or(Ok(()), |card| bind(s, IpFamily::V4, card))
+}
+
 /// A Mac app may only have 256 open, sockets included, unless it asks for more.
 fn more_files() {
     #[cfg(unix)]

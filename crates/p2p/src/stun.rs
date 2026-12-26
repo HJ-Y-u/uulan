@@ -11,7 +11,8 @@ use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
-use tokio::net::UdpSocket;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio::time::{interval, sleep, timeout};
@@ -160,6 +161,18 @@ pub async fn servers(ep: &Endpoint) -> Vec<SocketAddr> {
         *AT.lock().unwrap() = Some((Instant::now(), at.clone()));
     }
     at
+}
+
+/// What the server at the other end of `s` sees it as.
+pub async fn over_tcp(s: &mut TcpStream) -> Option<SocketAddr> {
+    let mut id = Id::default();
+    getrandom::fill(&mut id).ok()?;
+    s.write_all(&question(&id)).await.ok()?;
+    let mut b = vec![0; 20];
+    s.read_exact(&mut b).await.ok()?;
+    b.resize(20 + u16::from_be_bytes([b[2], b[3]]).min(1024) as usize, 0);
+    s.read_exact(&mut b[20..]).await.ok()?;
+    read(&b).filter(|(q, a)| *q == id && public(a)).map(|(_, a)| a)
 }
 
 /// What `server` says that `s`, a socket of one's own, is seen as.

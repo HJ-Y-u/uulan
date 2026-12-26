@@ -13,6 +13,7 @@ mod names;
 mod ports;
 mod punch;
 mod stun;
+mod tcp;
 
 use anyhow::{anyhow, bail, Context, Result};
 use iroh::endpoint::transports::{FourTuple, PathSelection, PathSelectionContext, PathSelector};
@@ -38,7 +39,7 @@ const FILES: &[u8] = b"uulan/files/1";
 /// How long the two may take to meet at the server: packets to one abroad get lost a lot.
 const MEET: Duration = Duration::from_secs(20);
 /// And then to find a straight way.
-const FIND: Duration = Duration::from_secs(25);
+const FIND: Duration = Duration::from_secs(30);
 /// How long a connection lasts without one (a computer changing networks).
 const LOST: Duration = Duration::from_secs(3);
 /// Connections a host has at a time; whoever makes them hasn't said the password yet.

@@ -9,11 +9,13 @@
 //!    have. That's a few blocks at most, or any: then 256 sockets against 2048 ports meet soon.
 //!  - both count: each sends from many sockets to the one port that the other's count will come to.
 //!  - both keep theirs: one opens its router first, with a packet that ends before the other's.
+//!  - nothing of that will do: over TCP (see `tcp`).
 //!
 //! The pair of sockets that hear of each other is iroh's from then on (`Hole`), under a name: an
 //! address that means something at this end only. (One that the other end gave might be somebody else's.)
 
 use crate::ports::{self, Net, BLOCK};
+use crate::tcp::{self, Stream};
 use crate::{card, stun};
 use anyhow::{Context as _, Result};
 use iroh::endpoint::Connection;
@@ -32,7 +34,8 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::{interval, sleep, timeout};
 
-const ROUNDS: u8 = 4;
+/// (The last one over TCP.)
+const ROUNDS: u8 = 5;
 /// iroh by itself, where it can do it; and how long it may take to use the pair found.
 const IROH: Duration = Duration::from_millis(2500);
 /// How many ports are opened after a count and before it, and after the highest seen of a block; then
@@ -408,7 +411,12 @@ pub async fn through(ep: &Endpoint, c: &Connection, viewer: bool, net: JoinHandl
             };
             *hole.lock().unwrap() = Some(Hole::new(main.clone(), way, name, real, here));
         };
-        let Some(part) = part(net, &theirs.net, viewer, round) else {
+        // (Over UDP it didn't work, though it should have: perhaps somebody on the way minds.)
+        let Some(part) = part(net, &theirs.net, viewer, round).filter(|_| round + 1 < ROUNDS) else {
+            if let Some(s) = tcp::meet(ep, c, &mut hears, viewer, round).await? {
+                let real = s.peer_addr()?;
+                put(Arc::new(Stream::new(s, name)), real).await;
+            }
             sleep(IROH).await;
             continue;
         };
