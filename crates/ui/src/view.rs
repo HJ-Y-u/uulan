@@ -1509,7 +1509,7 @@ impl MainView {
         let code = s.cfg.host.found_by();
         let g = group(&theme).child(setting_row(
             "允许从外网直连这台电脑",
-            Some("不在同一个局域网的设备，输入设备码和密码就能连。画面和操作不经过服务器；有些网络不允许直连，会连不上。".into()),
+            Some("不在同一个局域网也能控制这台电脑。画面和操作直接传输，不经过服务器。".into()),
             Switch::new("host-p2p").checked(wanted).on_click(cx.listener(|this, c: &bool, _, cx| {
                 let c = *c;
                 this.state.update(cx, |s, cx| s.set_host_p2p(c, cx));
@@ -1571,7 +1571,8 @@ impl MainView {
                 }))
         };
         let g = g.when_some(code, |g, code| {
-            let copied = code.to_string();
+            let (copied, link) = (code.to_string(), code.link());
+            let picture = crate::qr::qr(&link);
             let code = h_flex()
                 .gap_1()
                 .child(div().font_family(theme.mono_font_family.clone()).text_lg().child(code.to_string()))
@@ -1587,7 +1588,23 @@ impl MainView {
                         .tooltip("旧的设备码不能再用")
                         .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.new_code(cx)))),
                 );
-            g.child(info_row("设备码", code, false, &theme)).child(info_row("服务器", row, false, &theme))
+            let browser = h_flex().gap_4().children(picture).child(
+                v_flex()
+                    .gap_2()
+                    .items_start()
+                    .child(div().text_sm().child("手机扫一扫，输入密码就能控制，不用安装"))
+                    .child(
+                        Button::new("p2p-link-copy")
+                            .icon(IconName::Copy)
+                            .label("复制网页链接")
+                            .small()
+                            .tooltip("在别的电脑的浏览器里打开")
+                            .on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(link.clone())))),
+                    ),
+            );
+            g.child(info_row("设备码", code, false, &theme))
+                .child(info_row("网页", browser, false, &theme))
+                .child(info_row("服务器", row, false, &theme))
         });
         v_flex().gap_2().child(section("外网直连", &theme)).child(g).into_any_element()
     }

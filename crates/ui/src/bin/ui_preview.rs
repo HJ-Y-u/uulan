@@ -117,6 +117,23 @@ fn main() {
     }
     }
 
+    // 外网直连 is further down: a window that shows it all.
+    cx.update(|cx| state.update(cx, |s, _| (s.page, s.cfg.host.p2p) = (Page::Host, true)));
+    let tall = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds { origin: Default::default(), size: size(px(1000.), px(1500.)) })),
+        focus: false,
+        show: false,
+        ..Default::default()
+    };
+    let (far, _) = cx.update(|cx| gpui_kit::open_window(tall, cx, |window, cx| cx.new(|cx| MainView::new(state.clone(), window, cx)))).expect("open window");
+    for (appearance, mode) in [(Appearance::Dark, "dark"), (Appearance::Light, "light")] {
+        cx.update(|cx| uulan_ui::theme_apply(appearance, cx));
+        cx.run_until_parked();
+        cx.update_window(far, |_, window, cx| window.render_frame(cx)).unwrap();
+        cx.capture_screenshot(far).expect("offscreen rendering").save(format!("{out}/ui-host-far-{mode}.png")).expect("save png");
+    }
+    cx.update(|cx| state.update(cx, |s, _| (s.page, s.cfg.host.p2p) = (Page::About, false)));
+
     // 副屏: the two ways to start (and one computer to update), 允许被控 off, a password asked for
     // again, and in use.
     let (screen_window, screen_view) = cx

@@ -7,6 +7,7 @@ mod logs;
 #[cfg(target_os = "macos")]
 mod mac;
 mod picture;
+mod qr;
 mod state;
 mod theme;
 #[cfg(any(windows, target_os = "macos"))]
