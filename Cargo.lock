@@ -7903,7 +7903,7 @@ dependencies = [
 
 [[package]]
 name = "uulan"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -7920,7 +7920,7 @@ dependencies = [
 
 [[package]]
 name = "uulan-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "image",
@@ -7938,7 +7938,7 @@ dependencies = [
 
 [[package]]
 name = "uulan-host-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -7960,7 +7960,7 @@ dependencies = [
 
 [[package]]
 name = "uulan-ui"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7976,7 +7976,7 @@ dependencies = [
 
 [[package]]
 name = "uulan-web"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "flate2",
@@ -7995,7 +7995,7 @@ dependencies = [
 
 [[package]]
 name = "uulan-web-viewer"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "serde_json",
  "uulan-core",

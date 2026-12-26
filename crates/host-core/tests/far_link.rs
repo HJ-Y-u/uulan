@@ -126,6 +126,7 @@ impl Video for FakeVideo {
 
 fn params() -> Params {
     Params {
+        second_screen: None,
         width: 0,
         height: 0,
         fps: 60,

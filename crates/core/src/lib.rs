@@ -20,6 +20,7 @@ pub mod overlay;
 pub mod placement;
 pub mod proto;
 pub mod regions;
+pub mod second_screen;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod secure;
 pub mod session;
