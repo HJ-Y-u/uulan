@@ -1,4 +1,4 @@
-> **uulan 的副本**：netwatch 0.20.3（MIT OR Apache-2.0，<https://github.com/n0-computer/net-tools>），只加了 `set_default_bind_options`（`src/udp.rs` 里标着 `uulan:` 的几处），用来让 iroh 的 UDP 直接走真网卡。iroh 自己提供这个设置后（[iroh#4406](https://github.com/n0-computer/iroh/pull/4406)）就可以删掉。
+> **uulan 的副本**：netwatch 0.20.3（MIT OR Apache-2.0，<https://github.com/n0-computer/net-tools>），改动都在 `src/udp.rs` 里，标着 `uulan:`。`set_default_bind_options` 让 iroh 的 UDP 直接走真网卡，iroh 自己提供这个设置后（[iroh#4406](https://github.com/n0-computer/iroh/pull/4406)）可以删掉；`socket_on` 和 `set_on_stun` 用来从 iroh 的端口收发 STUN。
 
 # Netwatch
 

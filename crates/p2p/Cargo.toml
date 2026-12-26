@@ -9,9 +9,10 @@ description = "The straight way between two computers behind different routers (
 
 [dependencies]
 anyhow = "1"
+getrandom = "0.4"
 iroh = { version = "1.7", default-features = false, features = ["fast-apple-datapath", "portmapper", "tls-ring", "unstable-custom-transports", "unstable-net-report"] }
 netdev = "0.48"
-# vendor/netwatch: with the hook that keeps iroh's sockets on the network card.
+# vendor/netwatch: with the hooks that keep iroh's sockets on the network card and let STUN use them.
 netwatch = "0.20"
 socket2 = "0.6"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }

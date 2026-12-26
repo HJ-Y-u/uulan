@@ -5,7 +5,7 @@
 ## 代码结构
 
 - `crates/core`：协议、设置、设备发现、控制端的网络会话（Rust，两端共用）。
-- `crates/p2p`：外网直连（iroh），两端的桥；`vendor/netwatch` 是它依赖的库，改了一处。
+- `crates/p2p`：外网直连（iroh），两端的桥；`vendor/netwatch` 是它依赖的库，改了两处。
 - `crates/ui`：主窗口（设备、本机、设置）和托盘，用 GPUI 写，两端共用。
 - `client`：程序本体 `uulan`。Windows 的控制端在 `client/src/win`，被控端在 `client/src/host`。
 - `crates/mobile-ffi`：控制端连接的 C 接口（Android 还有 JNI），Mac 版和手机端共用。

@@ -10,6 +10,7 @@
 
 mod card;
 mod names;
+mod stun;
 
 use anyhow::{anyhow, bail, Context, Result};
 use iroh::endpoint::transports::{FourTuple, PathSelection, PathSelectionContext, PathSelector};
@@ -175,7 +176,13 @@ async fn endpoint(key: SecretKey, meet: &Meet, ways: Straight, host: bool) -> Re
     if host {
         b = b.alpns(vec![SESSION.to_vec(), FILES.to_vec()]);
     }
-    b.bind().await.map_err(|e| anyhow!("{e:#}"))
+    let ep = b.bind().await.map_err(|e| anyhow!("{e:#}"))?;
+    #[cfg(test)]
+    if *meet == Meet::Nowhere {
+        return Ok(ep);
+    }
+    tokio::spawn(stun::keep(ep.clone()));
+    Ok(ep)
 }
 
 /// Where the other end is, if the connection goes straight there.
@@ -198,12 +205,12 @@ pub fn try_server(server: &str) -> Result<(), &'static str> {
                 let denied = ep.home_relay_status().get().iter().any(|s| s.auth_denied_reason().is_some());
                 return Err(if denied { "这个服务器不让 uulan 使用" } else { NO_ANSWER });
             }
-            // Its other half, by which a computer learns its public address.
+            // The server tells a computer its public address too, if STUN can't.
             let mut report = ep.net_report();
             let end = Instant::now() + Duration::from_secs(6);
-            while !report.get().is_some_and(|r| r.has_udp()) {
+            while !(ep.addr().ip_addrs().any(stun::public) || report.get().is_some_and(|r| r.has_udp())) {
                 if Instant::now() > end {
-                    return Err("服务器的 UDP 7842 端口没有回应，两边没法直连，请在它的防火墙里放行");
+                    return Err("查不到本机的公网地址，没法直连。请在服务器的防火墙里放行 UDP 7842，或者换个网络");
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -566,7 +573,8 @@ mod tests {
     #[test]
     #[ignore = "needs the internet"]
     fn a_server_of_ones_own() {
-        const SERVER: &str = "https://usw1-1.relay.n0.iroh.link";
+        // (UDP to this one doesn't get through from China: the addresses are STUN's.)
+        const SERVER: &str = "https://aps1-1.relay.n0.iroh.link";
         assert_eq!(Meet::new(SERVER).unwrap(), Meet::Public);
         assert_eq!(Meet::new("https://relay.example.com").unwrap(), Meet::At("https://relay.example.com".parse().unwrap()));
         let t0 = Instant::now();
@@ -576,7 +584,7 @@ mod tests {
 
         let host = Arc::new(Echo::new());
         let at = Meet::At(SERVER.parse().unwrap());
-        let door = Door::with(SecretKey::generate().to_bytes(), host, at.clone(), Straight::Any).unwrap();
+        let door = Door::with(SecretKey::generate().to_bytes(), host, at.clone(), Straight::wanted()).unwrap();
         let (id, server) = door.address();
         assert_eq!(server.parse::<RelayUrl>().unwrap(), SERVER.parse().unwrap());
         // (There at once for whoever has it, and found a moment later.)

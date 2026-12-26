@@ -228,7 +228,7 @@ fn main() {
                     v.save_p2p_server(cx);
                     state.update(cx, |s, _| {
                         s.cfg.host.p2p_server = "https://relay.example.com".into();
-                        s.p2p_server_works = Some(Some(Err("服务器的 UDP 7842 端口没有回应，两边没法直连，请在它的防火墙里放行")));
+                        s.p2p_server_works = Some(Some(Err("查不到本机的公网地址，没法直连。请在服务器的防火墙里放行 UDP 7842，或者换个网络")));
                     });
                 }
             })

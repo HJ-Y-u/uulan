@@ -151,6 +151,35 @@ pub fn set_default_bind_options(options: BindOptions) {
     let _ = DEFAULT_BIND_OPTIONS.set(options);
 }
 
+/// uulan: the sockets in use (iroh makes a sender of each it opens).
+static SOCKETS: std::sync::Mutex<Vec<std::sync::Weak<UdpSocket>>> = std::sync::Mutex::new(Vec::new());
+
+fn remember(socket: &Arc<UdpSocket>) {
+    let mut all = SOCKETS.lock().unwrap();
+    if !all.iter().any(|s| s.as_ptr() == Arc::as_ptr(socket)) {
+        all.retain(|s| s.strong_count() > 0);
+        all.push(Arc::downgrade(socket));
+    }
+}
+
+/// uulan: the socket bound to `addr`, to send something of one's own from its port.
+pub fn socket_on(addr: SocketAddr) -> Option<Arc<UdpSocket>> {
+    let all: Vec<_> = SOCKETS.lock().unwrap().iter().filter_map(|s| s.upgrade()).collect();
+    all.into_iter().find(|s| s.local_addr().is_ok_and(|a| a == addr))
+}
+
+/// uulan: is shown each STUN message that comes in. (QUIC takes no notice of those.)
+static ON_STUN: std::sync::OnceLock<fn(&[u8])> = std::sync::OnceLock::new();
+
+/// uulan: sets it for this process, once.
+pub fn set_on_stun(f: fn(&[u8])) {
+    let _ = ON_STUN.set(f);
+}
+
+fn is_stun(packet: &[u8]) -> bool {
+    packet.len() >= 20 && packet[0] & 0xC0 == 0 && packet[4..8] == [0x21, 0x12, 0xA4, 0x42]
+}
+
 impl UdpSocket {
     /// Bind only Ipv4 on any interface.
     pub fn bind_v4(port: u16) -> io::Result<Self> {
@@ -570,6 +599,13 @@ impl UdpSocket {
                             "UDP recv"
                         );
                     }
+                    // uulan: see `set_on_stun`.
+                    if let Some(f) = ON_STUN.get() {
+                        for (buf, meta) in bufs.iter().zip(meta.iter()).take(count) {
+                            let packets = buf[..meta.len].chunks(meta.stride.max(1));
+                            packets.filter(|p| is_stun(p)).for_each(f);
+                        }
+                    }
                     return Poll::Ready(Ok(count));
                 }
                 Err(err) => {
@@ -590,6 +626,8 @@ impl UdpSocket {
 
     /// Creates a [`UdpSender`] sender.
     pub fn create_sender(self: Arc<Self>) -> UdpSender {
+        // uulan: see `socket_on`.
+        remember(&self);
         UdpSender::new(self)
     }
 

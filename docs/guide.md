@@ -145,7 +145,7 @@ Windows 控制 Mac 时默认 Ctrl 和 Win 互换，按 Windows 的习惯直接�
 
 不用装别的软件，也不受 Surge、Clash 等代理影响。目前控制端只支持 Windows 和 Mac。
 
-两台电脑通过 [iroh](https://github.com/n0-computer/iroh) 的公共服务器找到对方，画面和操作不经过服务器。uulan 没有中继：两边的网络不允许直连时就连不上，可以换个网络（比如手机热点），或者用下面的虚拟局域网。
+两台电脑通过 [iroh](https://github.com/n0-computer/iroh) 的公共服务器找到对方，用国内的 STUN 服务器（斗鱼、芒果 TV、B 站、小米）查自己的公网地址，画面和操作不经过这些服务器。uulan 没有中继：两边的网络不允许直连时就连不上，可以换个网络（比如手机热点），或者用下面的虚拟局域网。
 
 #### 用自己的服务器
 
@@ -167,7 +167,7 @@ bytes_per_second = 4096
 max_burst_bytes = 16384
 ```
 
-防火墙放行 TCP 80、443 和 UDP 7842。不要关 `enable_relay`，两台电脑要靠它约好同时打洞。
+防火墙放行 TCP 80、443，最好也放行 UDP 7842（STUN 查不到公网地址时用它查）。不要关 `enable_relay`，两台电脑要靠它约好同时打洞。
 
 ### 虚拟局域网
 
