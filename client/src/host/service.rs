@@ -802,7 +802,7 @@ fn host_config(cached: &mut Option<HostConfig>) -> HostConfig {
     let user = user_config().map(|c| c.host);
     match user {
         Some(h) => {
-            let changed = cached.as_ref().is_none_or(|c| c.port != h.port || c.password != h.password || c.enabled != h.enabled || c.web != h.web || c.p2p != h.p2p);
+            let changed = cached.as_ref() != Some(&h);
             if changed {
                 if let Ok(b) = serde_json::to_vec(&h) {
                     let _ = std::fs::write(cache_path(), b);
@@ -911,7 +911,7 @@ pub fn run_system_host() -> Result<()> {
         if let Err(e) = server.set_web(c.web && effective(c), &data_dir()) {
             log(format!("web: {e:#}"));
         }
-        if let Err(e) = server.set_p2p(c.p2p && effective(c), &data_dir()) {
+        if let Err(e) = server.set_p2p(c.found_at().filter(|_| effective(c)), &data_dir()) {
             log(format!("p2p: {e:#}"));
         }
     };
@@ -938,7 +938,7 @@ pub fn run_system_host() -> Result<()> {
         if effective(&c) != effective(&cfg) {
             server.set_enabled(effective(&c));
         }
-        if (c.web, c.p2p, effective(&c)) != (cfg.web, cfg.p2p, effective(&cfg)) {
+        if (c.web, c.found_at(), effective(&c)) != (cfg.web, cfg.found_at(), effective(&cfg)) {
             web(&c);
         }
         cfg = c;

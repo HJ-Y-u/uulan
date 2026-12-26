@@ -147,6 +147,28 @@ Windows 控制 Mac 时默认 Ctrl 和 Win 互换，按 Windows 的习惯直接�
 
 两台电脑通过 [iroh](https://github.com/n0-computer/iroh) 的公共服务器找到对方，画面和操作不经过服务器。uulan 没有中继：两边的网络不允许直连时就连不上，可以换个网络（比如手机热点），或者用下面的虚拟局域网。
 
+#### 用自己的服务器
+
+公共服务器都在国外，不保证稳定。可以在有公网 IP 的机器上运行 [iroh-relay](https://github.com/n0-computer/iroh/releases)（1.7），
+在被控端「外网直连」的「服务器」里填它的地址，uulan 会检查能不能用。控制端不用填，但要在局域网里再连一次。
+
+```toml
+# iroh-relay --config-path relay.toml
+enable_quic_addr_discovery = true
+
+[tls]
+hostname = "relay.example.com"
+contact = "you@example.com"
+cert_mode = "LetsEncrypt"
+
+# 只用来打洞：限速以后，别人拿去也转发不了画面
+[limits.client.rx]
+bytes_per_second = 4096
+max_burst_bytes = 16384
+```
+
+防火墙放行 TCP 80、443 和 UDP 7842。不要关 `enable_relay`，两台电脑要靠它约好同时打洞。
+
 ### 虚拟局域网
 
 推荐 Tailscale：
@@ -201,7 +223,7 @@ uulan 192.168.1.20 --password 123456 --res 4k --fps 120 --codec auto
 
 其他用法：
 
-- `uulan --host --password PW [--port N] [--web]`：不开界面，只当被控端（Windows、Mac 都可以）；`--web` 同时打开网页控制。
+- `uulan --host --password PW [--port N] [--web] [--p2p] [--p2p-server HOST]`：不开界面，只当被控端（Windows、Mac 都可以）；`--web` 同时打开网页控制，`--p2p` 允许从外网直连，`--p2p-server` 用自己的服务器。
 - `uulan --selftest [秒数]`：Mac，本机自测（见[测试和 CI](development.md#测试和-ci)）。
 - `uulan --install-service`、`uulan --uninstall-service`：Windows，安装 / 卸载系统服务，要管理员权限。
 - `uulan-windows-x64-setup.exe /S`：静默安装或更新（管理员），沿用上次的选择和位置（第一次装时全选）；

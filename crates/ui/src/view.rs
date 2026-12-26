@@ -81,6 +81,9 @@ pub struct MainView {
     host_pw: Entity<InputState>,
     editing_host_pw: bool,
     host_pw_error: Option<&'static str>,
+    p2p_server: Entity<InputState>,
+    editing_p2p_server: bool,
+    p2p_server_error: Option<&'static str>,
     /// The privacy screen's picture as the 设置 page shows it: None until read, then Some(None)
     /// for black. And why the last pick was refused.
     privacy_img: Option<Option<Arc<Image>>>,
@@ -158,6 +161,7 @@ impl MainView {
         let password = cx.new(|cx| InputState::new(window, cx).placeholder("被控端显示的密码").masked(true));
         let custom_mbps = cx.new(|cx| InputState::new(window, cx).default_value(custom));
         let host_pw = cx.new(|cx| InputState::new(window, cx).placeholder("4 到 32 个字符"));
+        let p2p_server = cx.new(|cx| InputState::new(window, cx).placeholder("relay.example.com"));
         let screen_pw = cx.new(|cx| InputState::new(window, cx).placeholder("主电脑上显示的密码").masked(true));
         let resolution = cx.new(|cx| SelectState::new(res_choices(), Some(IndexPath::new(res_ix)), window, cx));
         let codec_items: Choices = CodecPref::ALL.iter().map(|c| codec_label(*c, hevc).into()).collect();
@@ -197,6 +201,14 @@ impl MainView {
             if let InputEvent::PressEnter { .. } = ev {
                 this.start_with_password(cx);
             }
+        }));
+        subs.push(cx.subscribe_in(&p2p_server, window, |this, _, ev: &InputEvent, _, cx| match ev {
+            InputEvent::PressEnter { .. } => this.save_p2p_server(cx),
+            InputEvent::Change if this.p2p_server_error.is_some() => {
+                this.p2p_server_error = None;
+                cx.notify();
+            }
+            _ => {}
         }));
         subs.push(cx.subscribe_in(&host_pw, window, |this, _, ev: &InputEvent, _, cx| match ev {
             InputEvent::PressEnter { .. } => this.save_host_password(cx),
@@ -264,6 +276,9 @@ impl MainView {
             display_ids: Vec::new(),
             show_host_password: false,
             host_pw,
+            p2p_server,
+            editing_p2p_server: false,
+            p2p_server_error: None,
             editing_host_pw: false,
             privacy_img: None,
             privacy_img_error: None,
@@ -317,6 +332,31 @@ impl MainView {
                 cx.notify();
             }
         }
+    }
+
+    /// The person's own server for 外网直连: the input opens with the one in use.
+    pub fn edit_p2p_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = self.state.read(cx).cfg.host.p2p_server.trim_start_matches("https://").to_string();
+        self.p2p_server.update(cx, |i, cx| i.set_value(now, window, cx));
+        let focus = self.p2p_server.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        self.editing_p2p_server = true;
+        self.p2p_server_error = None;
+        cx.notify();
+    }
+
+    pub fn save_p2p_server(&mut self, cx: &mut Context<Self>) {
+        match uulan_core::config::check_server(&self.p2p_server.read(cx).value()) {
+            Ok(server) => {
+                self.editing_p2p_server = false;
+                self.p2p_server_error = None;
+                if server != self.state.read(cx).cfg.host.p2p_server {
+                    self.state.update(cx, |s, cx| s.set_p2p_server(server, cx));
+                }
+            }
+            Err(why) => self.p2p_server_error = Some(why),
+        }
+        cx.notify();
     }
 
     fn target(&self, cx: &App) -> Option<(String, u16)> {
@@ -1464,10 +1504,11 @@ impl MainView {
     fn p2p_block(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let s = self.state.read(cx);
-        let (wanted, error) = (s.cfg.host.p2p, s.host_p2p_error.clone());
+        let (wanted, error, works) = (s.cfg.host.p2p, s.host_p2p_error.clone(), s.p2p_server_works);
+        let server = s.cfg.host.p2p_server.trim_start_matches("https://").to_string();
         let g = group(&theme).child(setting_row(
             "允许从外网直连这台电脑",
-            Some("连过这台电脑的设备，不在同一个局域网时也能连。两边通过 iroh 的公共服务器找到对方，画面和操作不经过它；有些网络不允许直连，会连不上。".into()),
+            Some("连过这台电脑的设备，不在同一个局域网时也能连。服务器（默认用 iroh 的公共服务器）只帮两边找到对方，画面和操作不经过它；有些网络不允许直连，会连不上。".into()),
             Switch::new("host-p2p").checked(wanted).on_click(cx.listener(|this, c: &bool, _, cx| {
                 let c = *c;
                 this.state.update(cx, |s, cx| s.set_host_p2p(c, cx));
@@ -1478,6 +1519,57 @@ impl MainView {
         let g = g.children(error.map(|why| {
             div().px_4().py_3().border_t_1().border_color(theme.border).text_sm().text_color(theme.danger).child(why)
         }));
+        let row = if self.editing_p2p_server {
+            v_flex()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(Input::new(&self.p2p_server).w(px(260.)))
+                        .child(
+                            Button::new("p2p-server-save")
+                                .primary()
+                                .small()
+                                .label("保存")
+                                .on_click(cx.listener(|this, _, _, cx| this.save_p2p_server(cx))),
+                        )
+                        .child(Button::new("p2p-server-cancel").ghost().small().label("取消").on_click(cx.listener(|this, _, _, cx| {
+                            this.editing_p2p_server = false;
+                            cx.notify();
+                        }))),
+                )
+                .child(match self.p2p_server_error {
+                    Some(why) => div().text_sm().text_color(theme.danger).child(why),
+                    None => div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child("自己架设的 iroh-relay，留空用公共服务器。改了以后，其他设备要在局域网里再连一次。"),
+                })
+        } else {
+            v_flex()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(div().text_sm().child(if server.is_empty() { "iroh 公共服务器".to_string() } else { server }))
+                        .child(
+                            Button::new("p2p-server-edit")
+                                .label("修改")
+                                .ghost()
+                                .small()
+                                .on_click(cx.listener(|this, _, window, cx| this.edit_p2p_server(window, cx))),
+                        ),
+                )
+                .children(works.map(|w| {
+                    let (color, text) = match w {
+                        None => (theme.muted_foreground, "正在检查…"),
+                        Some(Ok(())) => (theme.success, "✓ 可以用"),
+                        Some(Err(why)) => (theme.danger, why),
+                    };
+                    div().text_sm().text_color(color).child(text)
+                }))
+        };
+        let g = g.when(wanted, |g| g.child(info_row("服务器", row, false, &theme)));
         v_flex().gap_2().child(section("外网直连", &theme)).child(g).into_any_element()
     }
 

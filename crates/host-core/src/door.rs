@@ -13,12 +13,12 @@ use uulan_core::known::DoorAt;
 const KEY_FILE: &str = "p2p-key";
 
 #[derive(Default)]
-pub(crate) struct Doorway(Mutex<Option<uulan_p2p::Door>>);
+pub(crate) struct Doorway(Mutex<Option<(uulan_p2p::Door, String)>>);
 
 impl Doorway {
     /// Where viewers find the door, while it is open.
     pub fn at(&self) -> DoorAt {
-        let (id, relay) = self.0.lock().unwrap().as_ref().map(|d| d.address()).unwrap_or_default();
+        let (id, relay) = self.0.lock().unwrap().as_ref().map(|(d, _)| d.address()).unwrap_or_default();
         DoorAt { id, relay }
     }
 }
@@ -44,18 +44,21 @@ impl uulan_p2p::Inside for Inside {
 }
 
 impl Server {
-    /// 允许从外网直连: opens the door (if it isn't yet) or closes it. `dir`: where its key is kept, by
-    /// which the devices that know this computer find it.
-    pub fn set_p2p(self: &Arc<Self>, on: bool, dir: &Path) -> Result<()> {
+    /// 允许从外网直连: opens the door or closes it (None). `at`: the server where viewers find this
+    /// computer ("": iroh's). `dir`: where the door's key is kept, by which they know it.
+    pub fn set_p2p(self: &Arc<Self>, at: Option<&str>, dir: &Path) -> Result<()> {
         let mut g = self.doorway.0.lock().unwrap();
-        if !on {
-            if g.take().is_some() {
-                log("p2p: off");
-            }
-        } else if g.is_none() {
+        if g.as_ref().map(|(_, now)| now.as_str()) == at {
+            return Ok(());
+        }
+        if g.take().is_some() {
+            log("p2p: off");
+        }
+        if let Some(at) = at {
             let inside = Inside { server: Arc::downgrade(self), udp: Arc::downgrade(&self.udp), port: self.port() };
-            *g = Some(uulan_p2p::Door::open(key(dir)?, Arc::new(inside)).context("没能打开外网直连")?);
-            log("p2p: on");
+            let door = uulan_p2p::Door::open(key(dir)?, at, Arc::new(inside)).context("没能打开外网直连")?;
+            *g = Some((door, at.to_string()));
+            log(format!("p2p: on, found at {}", if at.is_empty() { "iroh's servers" } else { at }));
         }
         Ok(())
     }

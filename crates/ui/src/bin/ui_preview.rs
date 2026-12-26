@@ -217,6 +217,31 @@ fn main() {
         println!("{path}");
     }
 
+    // 外网直连, and a server of the person's own for it: typed, saved, found not to work.
+    cx.update_window(tall, |_, window, cx| window.click("host-p2p", cx)).unwrap();
+    for name in ["on", "server-edit", "server-bad"] {
+        cx.update_window(tall, |_, window, cx| {
+            tall_view.update(cx, |v, cx| match name {
+                "on" => {}
+                "server-edit" => v.edit_p2p_server(window, cx),
+                _ => {
+                    v.save_p2p_server(cx);
+                    state.update(cx, |s, _| {
+                        s.cfg.host.p2p_server = "https://relay.example.com".into();
+                        s.p2p_server_works = Some(Some(Err("服务器的 UDP 7842 端口没有回应，两边没法直连，请在它的防火墙里放行")));
+                    });
+                }
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(tall, |_, window, cx| window.render_frame(cx)).unwrap();
+        let img = cx.capture_screenshot(tall).expect("offscreen rendering");
+        let path = format!("{out}/ui-host-p2p-{name}-dark.png");
+        img.save(&path).expect("save png");
+        println!("{path}");
+    }
+
     cx.update_window(tall, |_, window, _| window.remove_window()).unwrap();
     cx.run_until_parked();
 

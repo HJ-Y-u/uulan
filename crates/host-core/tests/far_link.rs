@@ -324,7 +324,7 @@ fn a_device_in_another_network_is_reached_through_its_door() {
         }
     });
     let t = Instant::now();
-    server.set_p2p(true, &dir).unwrap();
+    server.set_p2p(Some(""), &dir).unwrap();
     println!("door open after {} ms", t.elapsed().as_millis());
 
     // At home once.

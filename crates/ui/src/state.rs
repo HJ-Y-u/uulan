@@ -45,6 +45,8 @@ pub enum Msg {
     LogsExported(Result<std::path::PathBuf, String>),
     /// A check for a newer version finished (update.rs).
     UpdateChecked(Result<Option<Update>, String>),
+    /// The person's own server for 外网直连 was tried.
+    P2pServerTried(String, Result<(), &'static str>),
     /// In-app installer progress or result (update.rs).
     UpdateInstall(InstallStage),
 }
@@ -240,6 +242,8 @@ pub struct AppState {
     pub host_web: Option<u16>,
     pub host_web_error: Option<String>,
     pub host_p2p_error: Option<String>,
+    /// Whether the server just saved for it works; Some(None): being tried.
+    pub p2p_server_works: Option<Option<Result<(), &'static str>>>,
     /// Bumped when a session connects or ends, so windows can minimize / come back.
     pub session_epoch: u64,
     pub log_export: LogExport,
@@ -368,6 +372,7 @@ impl AppState {
             host_web: None,
             host_web_error: None,
             host_p2p_error: None,
+            p2p_server_works: None,
             session_epoch: 0,
             log_export: LogExport::Idle,
             update: UpdateState::default(),
@@ -406,6 +411,7 @@ impl AppState {
             host_web: None,
             host_web_error: None,
             host_p2p_error: None,
+            p2p_server_works: None,
             session_epoch: 0,
             log_export: LogExport::Idle,
             update: UpdateState::default(),
@@ -492,6 +498,12 @@ impl AppState {
                 }
                 None => self.start_session(req, true, None, cx),
             },
+            Msg::P2pServerTried(server, works) => {
+                // (Not if it was changed again since.)
+                if server == self.cfg.host.p2p_server {
+                    self.p2p_server_works = Some(Some(works));
+                }
+            }
             Msg::UpdateChecked(r) => {
                 let u = &mut self.update;
                 u.checking = false;
@@ -1160,8 +1172,8 @@ impl AppState {
 
     /// 允许网页控制 and 允许从外网直连 as the switches say.
     fn apply_host_extras(&mut self) {
-        let p2p = self.cfg.host.p2p && self.host_on;
-        self.host_p2p_error = self.host().and_then(|h| h.set_p2p(p2p).err());
+        let at = self.cfg.host.found_at().filter(|_| self.host_on);
+        self.host_p2p_error = self.host().and_then(|h| h.set_p2p(at).err());
         let on = self.cfg.host.web && self.host_on;
         let r = self.host().map_or(Ok(None), |h| h.set_web(on));
         (self.host_web, self.host_web_error) = match r {
@@ -1180,6 +1192,23 @@ impl AppState {
 
     pub fn set_host_p2p(&mut self, on: bool, cx: &mut Context<Self>) {
         self.cfg.host.p2p = on;
+        self.cfg.save();
+        self.apply_host_extras();
+        cx.notify();
+    }
+
+    /// `server`: from `config::check_server`.
+    pub fn set_p2p_server(&mut self, server: String, cx: &mut Context<Self>) {
+        self.cfg.host.p2p_server = server.clone();
+        self.p2p_server_works = None;
+        if let Some(h) = self.platform.host.clone().filter(|_| !server.is_empty()) {
+            let tx = self.tx.clone();
+            let tried = std::thread::Builder::new().name("p2p-server-try".into()).spawn(move || {
+                let works = h.try_p2p_server(&server);
+                let _ = tx.unbounded_send(Msg::P2pServerTried(server, works));
+            });
+            self.p2p_server_works = tried.is_ok().then_some(None);
+        }
         self.cfg.save();
         self.apply_host_extras();
         cx.notify();

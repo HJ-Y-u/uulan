@@ -395,7 +395,7 @@ pub struct SavedHost {
 }
 
 /// This computer as a host ("允许被控").
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HostConfig {
     pub enabled: bool,
@@ -405,11 +405,20 @@ pub struct HostConfig {
     pub web: bool,
     /// "允许从外网直连": devices that know this one reach it from other networks (crates/p2p).
     pub p2p: bool,
+    /// Where those devices find it: https://…, a server of the person's own (`check_server`); "": iroh's.
+    pub p2p_server: String,
+}
+
+impl HostConfig {
+    /// For `set_p2p`: the server, None while it is off.
+    pub fn found_at(&self) -> Option<&str> {
+        self.p2p.then_some(&self.p2p_server)
+    }
 }
 
 impl Default for HostConfig {
     fn default() -> Self {
-        HostConfig { enabled: false, password: String::new(), port: crate::proto::DEFAULT_PORT, web: false, p2p: false }
+        HostConfig { enabled: false, password: String::new(), port: crate::proto::DEFAULT_PORT, web: false, p2p: false, p2p_server: String::new() }
     }
 }
 
@@ -655,6 +664,26 @@ pub fn check_password(typed: &str) -> Result<&str, &'static str> {
     }
 }
 
+/// The address of the person's own server for 外网直连 as they typed it, https:// or not. Ok: what to
+/// keep ("": none, iroh's are used); Err: what to tell them.
+pub fn check_server(typed: &str) -> Result<String, &'static str> {
+    let t = typed.trim().trim_end_matches('/').to_ascii_lowercase();
+    if t.is_empty() {
+        return Ok(t);
+    }
+    let at = match t.split_once("://") {
+        None => &t[..],
+        Some(("https", at)) => at,
+        Some(_) => return Err("地址要以 https:// 开头"),
+    };
+    let (name, port) = at.split_once(':').map_or((at, "443"), |(n, p)| (n, p));
+    let label = |l: &str| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    if !name.contains('.') || !name.split('.').all(label) || !port.parse::<u16>().is_ok_and(|p| p > 0) {
+        return Err("地址不对，应该像 relay.example.com 这样");
+    }
+    Ok(format!("https://{at}"))
+}
+
 /// A random 6-digit password for a new host.
 pub fn new_password() -> String {
     use std::hash::{BuildHasher, Hasher};
@@ -812,6 +841,18 @@ pub fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_servers_address_as_typed() {
+        for ok in ["relay.example.com", " https://Relay.Example.com/ "] {
+            assert_eq!(check_server(ok).as_deref(), Ok("https://relay.example.com"));
+        }
+        assert_eq!(check_server("192.0.2.1:8443").as_deref(), Ok("https://192.0.2.1:8443"));
+        assert_eq!(check_server("  ").as_deref(), Ok(""));
+        for bad in ["http://relay.example.com", "relay", "relay..com", "a.b:0", "a.b:x", "a.b/path", "a b.c", "u@a.b", "https://"] {
+            assert!(check_server(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn chosen_passwords() {

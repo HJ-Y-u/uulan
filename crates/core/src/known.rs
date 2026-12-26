@@ -130,6 +130,9 @@ pub fn door(host: &str, port: u16) -> Option<DoorAt> {
     load().door(host, port, &id)
 }
 
+#[cfg(feature = "p2p")]
+pub use uulan_p2p::try_server;
+
 /// Those of the saved devices that have one.
 pub fn with_door(hosts: &[crate::config::SavedHost]) -> Vec<(String, u16)> {
     let d = load();

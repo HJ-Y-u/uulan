@@ -115,8 +115,12 @@ pub trait HostBackend: Send + Sync {
         false
     }
     /// 允许从外网直连: whether devices that know this computer reach it from other networks. As
-    /// `set_web`: while the host is started, and after each `start`.
-    fn set_p2p(&self, _on: bool) -> Result<(), String> {
+    /// `set_web`: while the host is started, and after each `start`. `at`: `HostConfig::found_at`.
+    fn set_p2p(&self, _at: Option<&str>) -> Result<(), String> {
+        Ok(())
+    }
+    /// Whether devices can find this computer at that server of the person's own (takes seconds).
+    fn try_p2p_server(&self, _server: &str) -> Result<(), &'static str> {
         Ok(())
     }
     /// Moves the second screen this computer has now to that side of its main display.

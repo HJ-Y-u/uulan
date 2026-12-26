@@ -43,13 +43,13 @@ pub struct HostOptions {
     pub max_kbps: u32,
     /// `run`: with the web viewer's page.
     pub web: bool,
-    /// `run`: also to viewers from other networks.
-    pub p2p: bool,
+    /// `run`: also to viewers from other networks, who find this computer there (`HostConfig::found_at`).
+    pub p2p: Option<String>,
 }
 
 impl Default for HostOptions {
     fn default() -> Self {
-        HostOptions { port: DEFAULT_PORT, password: String::new(), max_fps: 240, max_kbps: 400_000, web: false, p2p: false }
+        HostOptions { port: DEFAULT_PORT, password: String::new(), max_fps: 240, max_kbps: 400_000, web: false, p2p: None }
     }
 }
 
@@ -129,7 +129,7 @@ impl Server {
     pub fn set_enabled(&self, on: bool) {
         if !on {
             self.web.off();
-            let _ = self.core.set_p2p(false, std::path::Path::new(""));
+            let _ = self.core.set_p2p(None, std::path::Path::new(""));
         }
         self.core.set_enabled(on);
     }
@@ -139,10 +139,10 @@ impl Server {
         self.web.set(&self.core, on, dir)
     }
 
-    /// The door for viewers from other networks (`set_p2p` again once the host is on). `dir`: where its
-    /// key is kept.
-    pub fn set_p2p(&self, on: bool, dir: &std::path::Path) -> Result<()> {
-        self.core.set_p2p(on, dir)
+    /// The door for viewers from other networks (`set_p2p` again once the host is on). `at`:
+    /// `HostConfig::found_at`; `dir`: where its key is kept.
+    pub fn set_p2p(&self, at: Option<&str>, dir: &std::path::Path) -> Result<()> {
+        self.core.set_p2p(at, dir)
     }
 
     /// Takes new connections or not (refused ones are told `why_off`); the current session, if
@@ -441,13 +441,13 @@ pub fn start(opts: HostOptions) -> Result<Arc<Server>> {
 
 /// Command-line host: runs until the process is killed.
 pub fn run(opts: HostOptions) -> Result<()> {
-    let (web, p2p) = (opts.web, opts.p2p);
+    let (web, p2p) = (opts.web, opts.p2p.clone());
     let server = start(opts)?;
     let dir = crate::config::data_dir().unwrap_or_else(std::env::temp_dir);
     if let Some(p) = server.set_web(web, &dir)? {
         eprintln!("web viewer: https://<this computer's address>:{p}/");
     }
-    server.set_p2p(p2p, &dir)?;
+    server.set_p2p(p2p.as_deref(), &dir)?;
     loop {
         std::thread::park();
     }
