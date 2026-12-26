@@ -146,6 +146,8 @@ pub const U_PROBE_ANSWER: u8 = 0x1F;
 pub const PROBE_WAIT_US: u64 = 60_000;
 /// Hello stream trailer: the viewer takes U_FEC and U_AUDIO_FEC, and answers U_PROBE.
 pub const CAP_FEC: u32 = 1 << 15;
+/// Hello stream trailer: the viewer takes AUDIO_OPUS.
+pub const CAP_OPUS: u32 = 1 << 16;
 /// A round trip above this is no LAN: asking again for what was lost takes noticeably long, and the
 /// delay says nothing about congestion.
 pub const FAR_RTT_US: u64 = 15_000;
@@ -291,6 +293,11 @@ pub const U_PONG: u8 = 0x15;
 pub const U_HEARTBEAT: u8 = 0x16;
 pub const U_MOUSE_REL: u8 = 0x17;
 pub const U_AUDIO: u8 = 0x18;
+/// Before the samples of a U_AUDIO.
+pub const AUDIO_HEADER: usize = 19;
+/// In its channel count, to a far viewer with CAP_OPUS: instead of samples a u16 length and an Opus
+/// packet follow.
+pub const AUDIO_OPUS: u8 = 0x80;
 pub const U_TELEMETRY: u8 = 0x19;
 /// Client -> host: the sequence numbers (u32 each) of sound packets that didn't arrive. Older hosts
 /// ignore it.

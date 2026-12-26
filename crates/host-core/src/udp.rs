@@ -8,6 +8,7 @@ use crate::stats::{StageSampler, StageSummary};
 use crate::telemetry::ClientTelemetry;
 use anyhow::{Context, Result};
 use uulan_core::net::now_us;
+use uulan_core::opus;
 use uulan_core::proto::*;
 use uulan_core::secure::{Opener, Sealer};
 use std::collections::{HashMap, VecDeque};
@@ -151,6 +152,9 @@ pub struct Udp {
     far_rtt_us: AtomicU64,
     /// How many packets get lost, in millionths.
     loss_ppm: AtomicU64,
+    /// It takes sound as Opus (CAP_OPUS), and what packs it while the viewer is far away.
+    opus: AtomicBool,
+    encoder: Mutex<Option<opus::Encoder>>,
     /// It takes repair packets (CAP_FEC).
     fec: AtomicBool,
     /// The session's viewer asked for small video packets (T_SMALL_PACKETS).
@@ -213,6 +217,8 @@ impl Udp {
             audio_seq: AtomicU64::new(0),
             far_rtt_us: AtomicU64::new(0),
             loss_ppm: AtomicU64::new(0),
+            opus: AtomicBool::new(false),
+            encoder: Mutex::new(None),
             fec: AtomicBool::new(false),
             small: AtomicBool::new(false),
             closed: AtomicBool::new(false),
@@ -286,6 +292,12 @@ impl Udp {
     /// The viewer takes repair packets.
     pub(crate) fn set_fec(&self, on: bool) {
         self.fec.store(on, Relaxed);
+    }
+
+    /// The viewer takes sound as Opus.
+    pub(crate) fn set_opus(&self, on: bool) {
+        self.opus.store(on, Relaxed);
+        *self.encoder.lock().unwrap() = None;
     }
 
     /// The viewer is this round trip away and loses `loss` (0..1) of the packets; 0: it is close, and
@@ -394,17 +406,32 @@ impl Udp {
         if channels == 0 || token == 0 {
             return;
         }
-        let seq = self.audio_seq.fetch_add(1, Relaxed) as u32 + 1;
-        let mut w = Writer::with_capacity(32 + pcm.len() * 2);
-        w.udp_header(U_AUDIO, 0, token)
-            .u32(seq)
-            .u64(capture_us)
-            .u32(rate)
-            .u8(channels)
-            .u16((pcm.len() / channels as usize) as u16);
-        for &v in pcm {
-            w.i16(v);
+        let mut encoder = self.encoder.lock().unwrap();
+        if self.far_rtt_us.load(Relaxed) == 0 || !self.opus.load(Relaxed) {
+            *encoder = None;
+        } else if encoder.as_ref().is_none_or(|e| e.channels() != channels || rate != opus::RATE) {
+            *encoder = opus::Encoder::new(rate, channels);
         }
+        if let Some(e) = &mut *encoder {
+            e.push(pcm, capture_us, |packet, us| {
+                self.queue_audio(channels | AUDIO_OPUS, rate, us, opus::FRAMES, token, |w| {
+                    w.u16(packet.len() as u16).bytes(packet);
+                });
+            });
+            return;
+        }
+        self.queue_audio(channels, rate, capture_us, pcm.len() / channels as usize, token, |w| {
+            for &v in pcm {
+                w.i16(v);
+            }
+        });
+    }
+
+    fn queue_audio(&self, channels: u8, rate: u32, capture_us: u64, frames: usize, token: u32, sound: impl FnOnce(&mut Writer)) {
+        let seq = self.audio_seq.fetch_add(1, Relaxed) as u32 + 1;
+        let mut w = Writer::with_capacity(32 + frames * 4);
+        w.udp_header(U_AUDIO, 0, token).u32(seq).u64(capture_us).u32(rate).u8(channels).u16(frames as u16);
+        sound(&mut w);
         let mut q = self.q.lock().unwrap();
         q.audio.push((seq, w.0, token));
         q.wake = true;
@@ -1092,6 +1119,40 @@ mod tests {
         let ask: Vec<u8> = [1u32, 100, 500, 120].iter().flat_map(|s| s.to_le_bytes()).collect();
         send(&viewer, U_AUDIO_NACK, &ask);
         assert_eq!([next(), next()], [sent[99].clone(), sent[119].clone()]);
+        udp.close();
+    }
+
+    #[test]
+    fn sound_for_a_far_viewer_is_packed() {
+        let (udp, viewer) = session();
+        hello(&udp, &viewer);
+        viewer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        // The channel count, frames, capture time and length of the next packet.
+        let next = || {
+            let mut buf = [0u8; 2048];
+            loop {
+                let n = viewer.recv(&mut buf).expect("sound");
+                if buf[2] == U_AUDIO {
+                    let us = u64::from_le_bytes(buf[12..20].try_into().unwrap());
+                    return (buf[24], u16::from_le_bytes([buf[25], buf[26]]), us, n);
+                }
+            }
+        };
+        udp.set_far(50_000, 0.01);
+        udp.send_audio(&[7; 512], 2, 48_000, 0, TOKEN);
+        assert_eq!(next(), (2, 256, 0, 8 + AUDIO_HEADER + 1024), "an older viewer");
+        udp.set_opus(true);
+        for i in 0..15u64 {
+            udp.send_audio(&[7; 512], 2, 48_000, 1_000_000 + i * 256_000 / 48, TOKEN);
+        }
+        for i in 0..16u64 {
+            let (ch, frames, us, n) = next();
+            assert!(ch == 2 | AUDIO_OPUS && frames == 240 && n < 450, "{ch} {frames} {n}");
+            assert!(us.abs_diff(1_000_000 + i * 5_000) < 10, "packet {i} at {us}");
+        }
+        udp.set_far(0, 0.0);
+        udp.send_audio(&[7; 512], 2, 48_000, 2_000_000, TOKEN);
+        assert_eq!(next(), (2, 256, 2_000_000, 8 + AUDIO_HEADER + 1024), "close again");
         udp.close();
     }
 

@@ -1120,6 +1120,8 @@ fn stream_trailer(p: &Params) -> u32 {
         | if p.resume_privacy { HELLO_RESUME_PRIVACY } else { 0 }
         | if p.sharp_pointer { CAP_SHARP_POINTER } else { 0 }
         | CAP_FEC
+        // (The browser page plays the samples as they come.)
+        | if cfg!(target_arch = "wasm32") { 0 } else { CAP_OPUS }
 }
 
 /// A stream by its parts, in logs and test reports: "HEVC 4:4:4 regions".
@@ -2118,7 +2120,12 @@ impl UdpRx {
                 // As long as its header says: seq, capture time, rate, channels, frames, samples.
                 let mut h = Reader::new(&sum);
                 let (Some(s), Some(_), Some(_), Some(ch), Some(frames)) = (h.u32(), h.u64(), h.u32(), h.u8(), h.u16()) else { return };
-                let len = 19 + frames as usize * ch as usize * 2;
+                let len = AUDIO_HEADER
+                    + if ch & AUDIO_OPUS != 0 {
+                        2 + h.u16().unwrap_or(0) as usize
+                    } else {
+                        frames as usize * ch as usize * 2
+                    };
                 if s == seq && len <= sum.len() {
                     self.audio.repair_ms.store(REPAIR_SPARE_MS, Relaxed);
                     self.on_sound(&sum[..len], rx_now);
@@ -2794,33 +2801,46 @@ mod tests {
         let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
         let out = heard.clone();
         rx.audio_out = Some(Box::new(move |b: &[u8]| out.lock().unwrap().push(b.to_vec())));
-        // (Of different lengths, as they can be.)
-        let packets: Vec<Vec<u8>> = (1..=4u32)
+        // (Of different lengths, as they can be, and once the third is Opus.)
+        for opus in [0, AUDIO_OPUS] {
+            heard.lock().unwrap().clear();
+            rx.sound.clear();
+            let packets = sound_group(opus);
+            let mut sum = vec![0u8; packets.iter().map(|p| p.len()).max().unwrap()];
+            for p in &packets {
+                sum.iter_mut().zip(p).for_each(|(s, b)| *s ^= b);
+            }
+            for p in packets.iter().enumerate().filter(|(i, _)| *i != 2).map(|(_, p)| p) {
+                let mut w = Writer::with_capacity(8 + p.len());
+                w.udp_header(U_AUDIO, 0, TOKEN).bytes(p);
+                recv(&mut rx, &w.0);
+            }
+            let mut w = Writer::with_capacity(16 + sum.len());
+            w.udp_header(U_AUDIO_FEC, 0, TOKEN).u32(1).u8(4).bytes(&sum);
+            recv(&mut rx, &w.0);
+            assert_eq!(heard.lock().unwrap().last(), Some(&packets[2]));
+            // Again, with nothing missing: nothing.
+            recv(&mut rx, &w.0);
+            assert_eq!(heard.lock().unwrap().len(), 4);
+        }
+    }
+
+    /// Four sound packets; `opus`: AUDIO_OPUS for the third.
+    fn sound_group(opus: u8) -> Vec<Vec<u8>> {
+        (1..=4u32)
             .map(|seq| {
                 let frames = 200 + seq as u16 * 3;
                 let mut w = Writer::with_capacity(64);
-                w.u32(seq).u64(seq as u64 * 5_000).u32(48_000).u8(2).u16(frames);
+                w.u32(seq).u64(seq as u64 * 5_000).u32(48_000);
+                if seq == 3 && opus != 0 {
+                    w.u8(2 | opus).u16(240).u16(100).bytes(&[seq as u8; 100]);
+                    return w.0;
+                }
+                w.u8(2).u16(frames);
                 w.0.extend((0..frames as usize * 4).map(|i| (i as u32 * seq) as u8));
                 w.0
             })
-            .collect();
-        let mut sum = vec![0u8; packets.iter().map(|p| p.len()).max().unwrap()];
-        for p in &packets {
-            sum.iter_mut().zip(p).for_each(|(s, b)| *s ^= b);
-        }
-        for (i, p) in packets.iter().enumerate().filter(|(i, _)| *i != 2) {
-            let mut w = Writer::with_capacity(8 + p.len());
-            w.udp_header(U_AUDIO, 0, TOKEN).bytes(p);
-            recv(&mut rx, &w.0);
-            assert!(i < 4);
-        }
-        let mut w = Writer::with_capacity(16 + sum.len());
-        w.udp_header(U_AUDIO_FEC, 0, TOKEN).u32(1).u8(4).bytes(&sum);
-        recv(&mut rx, &w.0);
-        assert_eq!(heard.lock().unwrap().last(), Some(&packets[2]));
-        // Again, with nothing missing: nothing.
-        recv(&mut rx, &w.0);
-        assert_eq!(heard.lock().unwrap().len(), 4);
+            .collect()
     }
 
     #[test]
@@ -2994,45 +3014,46 @@ mod tests {
     #[test]
     fn hello_trailers() {
         let mut p = test_params();
-        // Always there: what the viewer takes of the stream (CAP_FEC at least), and so all before it.
+        // Always there: what the viewer takes of the stream (CAP_FEC and CAP_OPUS at least), and so all before it.
         const FEC: u16 = 1 << 15;
+        const OPUS: u16 = 1;
         let base = hello(&p).len() - 14;
         let tail = |p: &Params| {
             let h = hello(p);
             h[base..].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<u16>>()
         };
-        assert_eq!(tail(&p), [0, 0, 0, 0, 0, FEC, 0]);
+        assert_eq!(tail(&p), [0, 0, 0, 0, 0, FEC, OPUS]);
         p.viewport = Some((1280, 720));
-        assert_eq!(tail(&p), [1280, 720, 0, 0, 0, FEC, 0]);
+        assert_eq!(tail(&p), [1280, 720, 0, 0, 0, FEC, OPUS]);
         // The screen comes after the viewport; without a window, a 0×0 viewport keeps its place.
         p.screen = Some((3840, 2160, 150));
-        assert_eq!(tail(&p), [1280, 720, 3840, 2160, 150, FEC, 0]);
+        assert_eq!(tail(&p), [1280, 720, 3840, 2160, 150, FEC, OPUS]);
         p.viewport = None;
-        assert_eq!(tail(&p), [0, 0, 3840, 2160, 150, FEC, 0]);
+        assert_eq!(tail(&p), [0, 0, 3840, 2160, 150, FEC, OPUS]);
         p.screen = Some((0, 0, 100));
-        assert_eq!(tail(&p), [0, 0, 0, 0, 0, FEC, 0]);
+        assert_eq!(tail(&p), [0, 0, 0, 0, 0, FEC, OPUS]);
         p.screen = None;
         p.sharp_pointer = true;
-        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 1 << 14 | FEC, 0]);
+        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 1 << 14 | FEC, OPUS]);
         p.sharp_pointer = false;
         p.regions = true;
-        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32 | FEC, 0]);
+        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32 | FEC, OPUS]);
         p.chroma_444 = true;
-        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32 | 512 | FEC, 0]);
+        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32 | 512 | FEC, OPUS]);
         // HEVC because the viewer is set to it, or automatically.
         p.hevc = true;
-        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32 | 512 | FEC, 0]);
+        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32 | 512 | FEC, OPUS]);
         p.prefer_hevc = true;
-        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32 | 512 | 1024 | FEC, 0]);
+        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32 | 512 | 1024 | FEC, OPUS]);
         // Back for its privacy screen, whatever it takes of the stream.
         p.resume_privacy = true;
-        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32 | 512 | 1024 | 2048 | FEC, 0]);
+        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32 | 512 | 1024 | 2048 | FEC, OPUS]);
         p.regions = false;
-        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 2048 | FEC, 0]);
+        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 2048 | FEC, OPUS]);
         // A second screen says so after all of them, whichever there are.
         p.resume_privacy = false;
         p.second_screen = Some(ScreenDevice { name: "iPad".into(), id: "ab".into() });
-        assert_eq!(hello(&p)[base..base + 14], [&[0u8; 10][..], &FEC.to_le_bytes(), &[0; 2]].concat());
+        assert_eq!(hello(&p)[base..base + 14], [&[0u8; 10][..], &FEC.to_le_bytes(), &OPUS.to_le_bytes()].concat());
         assert_eq!(hello(&p)[base + 14..], [&[1, 4], &b"iPad"[..], &[2], b"ab"].concat());
         p.screen = Some((2360, 1640, 200));
         let h = hello(&p);

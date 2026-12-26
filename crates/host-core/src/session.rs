@@ -1028,6 +1028,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream, waiting: crate::server
         log(format!("the viewer is far away: {} ms", rtt / 1000));
     }
     server.udp.set_fec(hello.stream.unwrap_or(0) & CAP_FEC != 0);
+    server.udp.set_opus(hello.stream.unwrap_or(0) & CAP_OPUS != 0);
     server.udp.set_pace_mbps(adapt.pace_mbps() as u64);
     let ctrl = &adapt.ctrl;
     let (display_id, display_name) = platform.display();
