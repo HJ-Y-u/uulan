@@ -27,11 +27,22 @@
     <p id="trouble" class="trouble" role="alert" hidden></p>
     <div id="devices"></div>
     <section id="by-address">
-      <h3>按地址连接</h3>
+      <h3 id="by-code">连接其他电脑</h3>
       <form id="manual">
-        <input id="address" placeholder="被控端地址，如 10.0.0.8" autocomplete="off" autocapitalize="off" spellcheck="false" inputmode="url" aria-label="被控端的地址">
+        <input id="address" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="设备码或地址" aria-describedby="where">
         <button class="main">连接</button>
       </form>
+      <p id="where" class="hint" aria-live="polite"></p>
+      <svg id="where-picture" viewBox="0 0 320 176" role="img" aria-label="被控电脑上 uulan 的「本机」页：二维码和设备码" hidden>
+        <rect class="window" x="8" y="6" width="236" height="150" rx="10"/><path class="edge" d="M66 6v150"/>
+        <circle class="quiet" cx="20" cy="17" r="2.6"/><circle class="quiet" cx="29" cy="17" r="2.6"/><circle class="quiet" cx="38" cy="17" r="2.6"/>
+        <rect class="quiet" x="16" y="34" width="42" height="13" rx="4"/><text class="small" x="37" y="43.6" text-anchor="middle">本机</text>
+        <path class="faint" d="M18 58h30M18 72h24"/>
+        <text x="80" y="32">允许从外网直连</text><rect class="on" x="206" y="22" width="24" height="13" rx="6.5"/><circle class="knob" cx="223.5" cy="28.5" r="4.7"/>
+        <text class="number" x="80" y="88">123 456</text><text class="number" x="80" y="106">789 012</text>
+        <g id="where-squares"/>
+        <g class="phone"><rect x="250" y="66" width="56" height="102" rx="9"/><path d="M272 73h12"/><path class="look" d="M262 100v-8h8M294 100v-8h-8M262 128v8h8M294 128v8h-8M262 114h32"/></g>
+      </svg>
     </section>
   </main>
   <main id="page-settings" hidden>

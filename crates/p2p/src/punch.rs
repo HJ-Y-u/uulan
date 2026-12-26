@@ -44,14 +44,14 @@ const AFTER: u16 = 160;
 const BEFORE: u16 = 64;
 const HIGHER: u16 = 32;
 /// Sockets of an end with blocks, and of one whose ports may be any.
-const COUNTED: usize = 16;
+pub const COUNTED: usize = 16;
 const ANY: usize = 256;
 /// Ports opened for those: with so many, one is right 98 % of the times; and as many more meanwhile.
-const FIRST: usize = 1024;
+pub const FIRST: usize = 1024;
 const OPENED: usize = 2 * FIRST;
 /// Sockets where both count, and the one after the other's count that they send to.
-const BOTH: usize = 64;
-const AHEAD: u16 = 24;
+pub const BOTH: usize = 64;
+pub const AHEAD: u16 = 24;
 /// Asked again after so long.
 const AGAIN: Duration = Duration::from_millis(250);
 /// Of the packet that only opens the router here: past the routers of this end, not to the other's.
@@ -66,7 +66,7 @@ const VERSION: u8 = 2;
 pub type Token = [u8; 12];
 
 #[derive(Clone, Debug, PartialEq)]
-enum Theirs {
+pub enum Theirs {
     Fixed(Vec<SocketAddr>),
     Counts(Vec<SocketAddr>),
     Any(IpAddr, RangeInclusive<u16>),
@@ -187,10 +187,10 @@ impl Hears<'_> {
 /// "Do you hear me?", from the end that chooses the pair; the answer; and that it is this pair.
 const ASK: [u8; 2] = [0, 1];
 const ANSWER: [u8; 2] = [1, 1];
-const THIS: [u8; 2] = [0, 0x11];
+pub const THIS: [u8; 2] = [0, 0x11];
 
 /// `token`: what whoever gets it is to be asked with. (None: it only opens the router.)
-fn packet(what: [u8; 2], token: Option<&Token>) -> [u8; 20] {
+pub fn packet(what: [u8; 2], token: Option<&Token>) -> [u8; 20] {
     let mut m = [0; 20];
     m[..2].copy_from_slice(&what);
     m[4..8].copy_from_slice(&stun::COOKIE);
@@ -272,7 +272,7 @@ fn part(net: Net, theirs: &Theirs, viewer: bool, round: u8) -> Option<Part> {
 
 /// Where the next ones of the end that saw those are, the likeliest first; and how many are in blocks
 /// that were seen. (The others are next to them.)
-fn likely(seen: &[SocketAddr]) -> (Vec<SocketAddr>, usize) {
+pub fn likely(seen: &[SocketAddr]) -> (Vec<SocketAddr>, usize) {
     let last = seen[0].port();
     let mut ports: Vec<u16> = (last..=last.saturating_add(AFTER)).skip(1).collect();
     ports.extend(last.saturating_sub(BEFORE)..=last);
@@ -296,7 +296,7 @@ fn likely(seen: &[SocketAddr]) -> (Vec<SocketAddr>, usize) {
 }
 
 /// `OPENED` of them, any.
-fn some_of(ports: RangeInclusive<u16>) -> Vec<u16> {
+pub fn some_of(ports: RangeInclusive<u16>) -> Vec<u16> {
     let mut ports: Vec<_> = ports.collect();
     let n = ports.len().min(OPENED);
     let mut any = vec![0; 4 * n];
@@ -464,7 +464,7 @@ impl From<&Net> for Theirs {
 
 impl Theirs {
     /// For the log.
-    fn name(&self) -> &'static str {
+    pub fn name(&self) -> &'static str {
         match self {
             Theirs::Fixed(_) => "fixed ports",
             Theirs::Counts(_) => "counted ports",

@@ -15,6 +15,7 @@ use std::sync::Mutex;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -35,21 +36,21 @@ const WITHIN: Duration = Duration::from_millis(3500);
 /// Where a network counts its ports: so many of the next ones.
 const NEXT: u16 = 8;
 /// Waiting to be sent, at most: what comes then is lost, as in a router.
-const QUEUE: usize = 128;
-/// Longer ones aren't iroh's.
-const LONGEST: usize = 2048;
+pub const QUEUE: usize = 128;
+/// Longer ones aren't iroh's, nor a browser's.
+pub const LONGEST: usize = 2048;
 
 /// This end's port, seen from outside as (one of) those. It is as long as the connections to the
 /// servers are.
-struct Port {
+pub struct Port {
     listens: TcpSocket,
-    port: u16,
-    seen: Vec<SocketAddr>,
+    pub port: u16,
+    pub seen: Vec<SocketAddr>,
     _open: Vec<TcpStream>,
 }
 
 /// One of several with the same port.
-fn socket(port: u16) -> io::Result<TcpSocket> {
+pub fn socket(port: u16) -> io::Result<TcpSocket> {
     let s = TcpSocket::new_v4()?;
     s.set_reuseaddr(true)?;
     #[cfg(unix)]
@@ -61,7 +62,7 @@ fn socket(port: u16) -> io::Result<TcpSocket> {
     Ok(s)
 }
 
-async fn port(ep: &Endpoint) -> Result<Port> {
+pub async fn port(ep: &Endpoint) -> Result<Port> {
     let listens = socket(0)?;
     let port = listens.local_addr()?.port();
     let names = ep.dns_resolver()?.clone();
@@ -213,24 +214,31 @@ pub struct Stream {
     _tasks: JoinSet<io::Result<()>>,
 }
 
+/// As they are sent over TCP.
+pub fn framed(p: &[u8]) -> Vec<u8> {
+    [&(p.len() as u16).to_be_bytes(), p].concat()
+}
+
+pub async fn send_all(mut going: mpsc::Receiver<Vec<u8>>, mut tx: OwnedWriteHalf) -> io::Result<()> {
+    let mut b = Vec::new();
+    while let Some(p) = going.recv().await {
+        b.clear();
+        b.extend(p);
+        while let Some(p) = going.try_recv().ok().filter(|_| b.len() < 32 << 10) {
+            b.extend(p);
+        }
+        tx.write_all(&b).await?;
+    }
+    Ok(())
+}
+
 impl Stream {
     pub fn new(s: TcpStream, name: SocketAddr) -> Stream {
-        let (rx, mut tx) = s.into_split();
-        let (out, mut going) = mpsc::channel::<Vec<u8>>(QUEUE);
+        let (rx, tx) = s.into_split();
+        let (out, going) = mpsc::channel(QUEUE);
         let (came, come) = mpsc::channel(QUEUE);
         let mut tasks = JoinSet::new();
-        tasks.spawn(async move {
-            let mut b = Vec::new();
-            while let Some(p) = going.recv().await {
-                b.clear();
-                b.extend(p);
-                while let Some(p) = going.try_recv().ok().filter(|_| b.len() < 32 << 10) {
-                    b.extend(p);
-                }
-                tx.write_all(&b).await?;
-            }
-            Ok(())
-        });
+        tasks.spawn(send_all(going, tx));
         tasks.spawn(async move {
             let mut rx = BufReader::with_capacity(64 << 10, rx);
             loop {
@@ -248,7 +256,7 @@ impl Stream {
 impl Detour for Stream {
     fn poll_send(&self, _: &mut Context, t: &Transmit<'_>) -> Poll<io::Result<()>> {
         for p in t.contents.chunks(t.segment_size.unwrap_or(LONGEST).max(1)).filter(|p| p.len() <= LONGEST) {
-            let _ = self.out.try_send([&(p.len() as u16).to_be_bytes(), p].concat());
+            let _ = self.out.try_send(framed(p));
         }
         Poll::Ready(Ok(()))
     }

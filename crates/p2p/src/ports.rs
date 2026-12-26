@@ -72,7 +72,7 @@ pub async fn here(ep: &Endpoint) -> Net {
 }
 
 /// What several new sockets are seen as, in the order they asked.
-async fn more(servers: &[SocketAddr]) -> Vec<SocketAddr> {
+pub async fn more(servers: &[SocketAddr]) -> Vec<SocketAddr> {
     let mut all = JoinSet::new();
     for ((i, s), server) in card::sockets(QUESTIONS).into_iter().enumerate().zip(servers.iter().copied().cycle()) {
         all.spawn(async move {
@@ -90,7 +90,7 @@ fn block(a: &SocketAddr) -> u16 {
 }
 
 /// `seen`: in the order they were given out, the last `now` of them just now.
-fn judge(seen: &[SocketAddr], now: usize) -> Net {
+pub fn judge(seen: &[SocketAddr], now: usize) -> Net {
     let Some(last) = seen.last() else { return Net::Silent };
     let now: Vec<_> = seen[seen.len().saturating_sub(now)..].iter().filter(|a| a.ip() == last.ip()).copied().collect();
     let seen: Vec<_> = seen.iter().filter(|a| a.ip() == last.ip()).copied().collect();

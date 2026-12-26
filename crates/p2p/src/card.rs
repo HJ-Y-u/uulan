@@ -6,6 +6,8 @@ use netwatch::{BindOptions, IpFamily};
 use socket2::SockRef;
 use std::io;
 use std::net::{Ipv4Addr, UdpSocket};
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Once;
 
 /// Every UDP socket iroh opens from now on (each time anew: the card may have changed).
@@ -34,6 +36,37 @@ pub fn sockets(n: usize) -> Vec<tokio::net::UdpSocket> {
     (0..n).map_while(|i| one(i).ok()).collect()
 }
 
+/// This computer's addresses there, IPv4 and IPv6: those it goes to the internet from.
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+pub fn here() -> (Option<IpAddr>, Option<IpAddr>) {
+    // (Nothing is sent. Any addresses out there do.)
+    let from = |any: IpAddr, to: SocketAddr| {
+        let s = UdpSocket::bind((any, 0)).ok()?;
+        to_card(&s, any)?;
+        s.connect(to).ok()?;
+        Some(s.local_addr().ok()?.ip()).filter(|a| !a.is_unspecified() && !a.is_loopback())
+    };
+    let four = from(Ipv4Addr::UNSPECIFIED.into(), ([223, 5, 5, 5], 53).into());
+    let six = from(Ipv6Addr::UNSPECIFIED.into(), ([0x2400, 0x3200, 0, 0, 0, 0, 0, 1], 53).into());
+    // (Others than those of the open internet are of no use to anybody far away.)
+    (four, six.filter(|a| matches!(a, IpAddr::V6(a) if a.segments()[0] & 0xE000 == 0x2000)))
+}
+
+/// A socket at one of them.
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+pub fn at(ip: IpAddr) -> io::Result<tokio::net::UdpSocket> {
+    let s = UdpSocket::bind((ip, 0))?;
+    to_card(&s, ip);
+    s.set_nonblocking(true)?;
+    tokio::net::UdpSocket::from_std(s)
+}
+
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+fn to_card(s: &UdpSocket, ip: IpAddr) -> Option<()> {
+    let family = if ip.is_ipv4() { IpFamily::V4 } else { IpFamily::V6 };
+    index().map_or(Some(()), |card| bind(&SockRef::from(s), family, card).ok())
+}
+
 /// That IPv4 socket, too.
 pub fn keep_to(s: &SockRef<'_>) -> io::Result<()> {
     index().map_or(Ok(()), |card| bind(s, IpFamily::V4, card))
@@ -44,8 +77,8 @@ fn more_files() {
     #[cfg(unix)]
     unsafe {
         let mut l: libc::rlimit = std::mem::zeroed();
-        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) == 0 && l.rlim_cur < 1024 {
-            l.rlim_cur = l.rlim_max.min(1024);
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) == 0 && l.rlim_cur < 4096 {
+            l.rlim_cur = l.rlim_max.min(4096);
             libc::setrlimit(libc::RLIMIT_NOFILE, &l);
         }
     }

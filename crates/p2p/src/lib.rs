@@ -14,6 +14,8 @@ mod ports;
 mod punch;
 mod stun;
 mod tcp;
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+mod web;
 
 use anyhow::{anyhow, bail, Context, Result};
 use iroh::endpoint::transports::{FourTuple, PathSelection, PathSelectionContext, PathSelector};
@@ -354,6 +356,9 @@ pub trait Inside: Send + Sync + 'static {
 pub struct Door {
     ep: Endpoint,
     meet: Meet,
+    /// The same for web pages.
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+    _pages: Option<web::Pages>,
 }
 
 impl Door {
@@ -365,6 +370,12 @@ impl Door {
 
     fn with(key: [u8; 32], inside: Arc<dyn Inside>, meet: Meet, ways: Straight) -> Result<Door> {
         let ep = runtime().block_on(endpoint(SecretKey::from_bytes(&key), &meet, ways, true))?;
+        #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+        let pages = {
+            let _on = runtime().enter();
+            let pages = web::open(&key, ep.clone(), meet.clone(), ways, inside.clone());
+            pages.inspect_err(|e| inside.log(&format!("web: no pages from elsewhere: {e:#}"))).ok()
+        };
         let e = ep.clone();
         runtime().spawn(async move {
             let inside_now = Arc::new(AtomicUsize::new(0));
@@ -384,7 +395,12 @@ impl Door {
                 });
             }
         });
-        Ok(Door { ep, meet })
+        Ok(Door {
+            ep,
+            meet,
+            #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+            _pages: pages,
+        })
     }
 
     /// What a viewer needs to get here: whose door it is, and the server it is met at (none so far: "").

@@ -86,6 +86,12 @@ input[type=checkbox] { width: 17px; height: 17px; accent-color: var(--main); mar
 .do { color: var(--link); font-size: 13px; flex: none; } .device .forget { position: absolute; right: 6px; top: 6px; border: 0; padding: 5px; background: none; color: var(--dim); opacity: 0; } .forget .icon { width: 14px; height: 14px; }
 .device:hover .forget, .forget:focus-visible { opacity: 1; }
 #by-address { display: grid; gap: 10px; margin-top: 6px; } #manual { display: flex; gap: 8px; } #manual input { flex: 1; } #manual button { padding: 6px 20px; }
+#by-address .bad { color: var(--bad); } [data-site] #devices:not(:has(.device)) { display: none; }
+[data-site] #address { font-size: 22px; padding: 11px 14px; font-variant-numeric: tabular-nums; } [data-site] #address::placeholder { font-size: 17px; }
+#where-picture { width: min(360px, 100%); margin: 22px auto 0; display: block; font-size: 10px; fill: var(--text); stroke-linecap: round; stroke-linejoin: round; }
+#where-picture .window { fill: var(--card); stroke: var(--line); } #where-picture .edge { stroke: var(--line); } #where-picture .quiet { fill: var(--press); } #where-picture .faint { stroke: var(--press); stroke-width: 5; } #where-picture .small { font-size: 8.5px; }
+#where-picture .on { fill: var(--main); } #where-picture .knob { fill: #fff; } #where-picture .number { font-size: 15px; font-weight: 600; fill: var(--link); font-variant-numeric: tabular-nums; } #where-squares { fill: var(--text); }
+#where-picture .phone { fill: var(--bg); stroke: var(--dim); stroke-width: 2; } #where-picture .look { fill: none; stroke: var(--link); }
 .trouble { padding: 11px 14px; border-radius: 10px; color: var(--bad); border: 1px solid currentColor; background: var(--card); }
 #rescan:disabled .icon { animation: spin 1s linear infinite; }
 @media (hover: none) { .device .forget { opacity: .7; } .device:has(.forget) .do { margin-right: 22px; } }

@@ -2,6 +2,7 @@
 
 import { card, go, heading, line, note, segments, select, slider, toggle } from './controls.js';
 import { $, el, icon, toast } from './dom.js';
+import { parseCode, spaced } from './far.js';
 import { HIDING, speed, TOUCH_MODES } from './panel.js';
 
 const OS = ['Mac', 'Windows'];
@@ -22,6 +23,11 @@ export const store = {
     }
   },
 };
+
+/** Somewhere on the internet: over its 设备码. In this network it is as near as ever. */
+export const isFar = (d) => !!d.code && !d.online && !d.here;
+/** The page is on a website, not served by a computer that runs uulan. */
+const SITE = 'site' in document.documentElement.dataset;
 
 /** 外观: 'system', 'light' or 'dark'. */
 export function theme(v = store.get('theme', 'system')) {
@@ -46,10 +52,21 @@ export class Home {
       b.prepend(icon(b.dataset.page === 'devices' ? 'display' : 'center'));
       b.onclick = () => this.page(b.dataset.page);
     }
+    const typed = $('address');
+    typed.oninput = (e) => {
+      this.wrong(false);
+      const v = typed.value;
+      if (/[^\d\s-]/.test(v) || typed.selectionEnd < v.length) return;
+      typed.value = spaced(v);
+      // All there: nothing more to press.
+      if (v.replace(/\D/g, '').length >= 12 && !e.inputType?.startsWith('delete')) $('manual').requestSubmit();
+    };
     $('manual').onsubmit = (e) => {
       e.preventDefault();
-      const m = /^\[?([^\]\s]+?)\]?(?::(\d{1,5}))?$/.exec($('address').value.trim());
-      if (m) this.open({ host: m[1], port: Number(m[2] ?? 47800), name: m[1] });
+      const v = typed.value.trim(), code = parseCode(v), m = /^\[?([^\]\s]+?)\]?(?::(\d{1,5}))?$/.exec(v);
+      if (code) this.openCode(code);
+      else if (m && !SITE && this.info?.others && /[.:a-z]/i.test(v)) this.open({ host: m[1], port: Number(m[2] ?? 47800), name: m[1] });
+      else if (v) this.wrong(true);
     };
     $('password-no').onclick = () => $('password').close('no');
     const field = $('password-text'), eye = $('password-eye');
@@ -74,13 +91,51 @@ export class Home {
     $('home').scrollTop = $(`page-${name}`).scrollTop = 0;
   }
 
+  /** Nothing to choose from yet: what to look for on the other computer. */
+  first(on) {
+    $('by-code').textContent = on ? '连接电脑' : '连接其他电脑';
+    $('where-picture').toggleAttribute('hidden', !on);
+    if (!on || $('where-squares').firstChild) return;
+    // What a QR code looks like.
+    const rows = ['1111111', '1000001', '1011101', '1011101', '1011101', '1000001', '1111111'], size = 21, k = 3;
+    const at = (x, y) => {
+      const corner = x < 8 && y < 8 ? [x, y] : x > 12 && y < 8 ? [x - 14, y] : x < 8 && y > 12 ? [x, y - 14] : null;
+      return corner ? rows[corner[1]]?.[corner[0]] === '1' : (x * 7 + y * 11 + x * y * 3) % 5 < 2;
+    };
+    let d = '';
+    for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) if (at(x, y)) d += `M${166 + x * k} ${62 + y * k}h${k}v${k}h-${k}z`;
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('d', d);
+    $('where-squares').append(path);
+  }
+
+  wrong(on) {
+    const p = $('where');
+    p.classList.toggle('bad', on);
+    p.textContent = on ? '设备码不对，请再核对一遍' : '设备码在被控电脑的 uulan「本机」页，用手机扫那里的二维码就不用输入';
+  }
+
   async start() {
-    this.info = await fetch('api/info', { cache: 'no-store' }).then((r) => r.json());
-    $('via').textContent = `由 ${this.info.name} 提供`;
-    $('by-address').hidden = !this.info.others;
+    if (SITE) $('address').inputMode = 'numeric';
+    this.info = SITE ? { others: false } : await fetch('api/info', { cache: 'no-store' }).then((r) => r.json());
+    $('via').textContent = SITE ? '画面直接传输，不经过服务器' : `由 ${this.info.name} 提供`;
+    $('address').placeholder = this.info.others ? '设备码，或局域网地址' : '12 位设备码';
+    this.wrong(false);
     this.draw();
     if (this.info.others) this.scan();
     else $('rescan').hidden = true;
+  }
+
+  /** `#123456789012`: from the QR code or the link of the 本机 page. */
+  link() {
+    const code = parseCode(decodeURIComponent(location.hash.slice(1)));
+    if (location.hash) history.replaceState(history.state, '', location.pathname + location.search);
+    if (code) this.openCode(code);
+  }
+
+  openCode({ digits, server }) {
+    const code = server ? `${digits}@${server}` : digits;
+    this.open(this.saved.find((d) => d.code === code) ?? { code, name: spaced(digits) });
   }
 
   async scan() {
@@ -99,34 +154,38 @@ export class Home {
   }
 
   same(a, b) {
-    return a.id && b.id ? a.id === b.id : !!a.here === !!b.here && a.host === b.host && a.port === b.port;
+    if (a.id && b.id) return a.id === b.id;
+    return a.code && b.code ? a.code === b.code : !!a.here === !!b.here && a.host === b.host && a.port === b.port;
   }
 
   list() {
     const { info } = this;
+    if (SITE) return this.saved;
     const here = { here: true, id: info.id, name: info.name, os: info.os, port: info.port, online: true };
     const all = [here];
     for (const f of this.found) if (!f.here && !all.some((d) => this.same(d, f))) all.push({ ...f, online: true });
-    if (info.others) for (const d of this.saved) if (!all.some((x) => this.same(x, d)) && !d.here) all.push({ ...d, online: false });
+    for (const d of this.saved) if ((info.others || d.code) && !all.some((x) => this.same(x, d)) && !d.here) all.push({ ...d, online: false });
     return all.map((d) => ({ ...this.saved.find((x) => this.same(x, d)), ...d }));
   }
 
   draw() {
     if (!this.info) return;
     const device = (d) => {
-      const where = d.here ? '提供这个网页的电脑' : d.port === 47800 ? d.host : `${d.host}:${d.port}`;
+      const far = isFar(d), where = d.here ? '提供这个网页的电脑' : far ? spaced(parseCode(d.code)?.digits ?? '') : d.port === 47800 ? d.host : `${d.host}:${d.port}`;
       const main = d.displays?.find((x) => x.main) ?? d.displays?.[0];
       const size = main && `${main.width}×${main.height}${d.displays.length > 1 ? ` 等 ${d.displays.length} 块屏` : ''}`;
       const known = this.saved.some((x) => this.same(x, d));
-      return el('div', { class: d.online ? 'device on' : 'device' },
+      return el('div', { class: d.online || far ? 'device on' : 'device' },
         el('button', { class: 'open', onclick: () => this.open(d) },
           el('span', { class: 'screen' }, icon('display')),
           el('span', { class: 'who' }, el('strong', {}, d.name),
             el('small', {}, [OS[d.os], where, size].filter(Boolean).join(' · ')),
-            el('small', { class: 'state' }, el('i'), [d.online ? '在线' : '没有搜到', d.password != null && '已记住密码'].filter(Boolean).join(' · '))),
+            el('small', { class: 'state' }, !far && el('i'), [far ? '外网直连' : d.online ? '在线' : '没有搜到', d.password != null && '已记住密码'].filter(Boolean).join(' · '))),
           el('span', { class: 'do' }, d.password != null ? '一键连接' : '连接')),
         known ? el('button', { class: 'forget', title: '忘掉这台电脑和它的密码', 'aria-label': `忘掉 ${d.name}`, onclick: () => this.forget(d) }, icon('close')) : null);
     };
+    this.first(SITE && !this.saved.length);
+    if (SITE) return $('devices').replaceChildren(el('div', { class: 'devices' }, ...this.list().map(device)));
     const all = this.list(), away = all.filter((d) => !d.online);
     $('devices').replaceChildren(...[
       el('div', { class: 'devices' }, ...all.filter((d) => d.online).map(device)),
@@ -150,8 +209,8 @@ export class Home {
 
   /** What is worth keeping of a device one was connected to. */
   remember(d) {
-    const { here, id, name, os, host, port, display, native, password } = d;
-    this.saved = [{ here, id, name, os, host, port, display, native, password }, ...this.saved.filter((x) => !this.same(x, d))].slice(0, 24);
+    const { here, id, name, os, host, port, code, met, display, native, password } = d;
+    this.saved = [{ here, id, name, os, host, port, code, met, display, native, password }, ...this.saved.filter((x) => !this.same(x, d))].slice(0, 24);
     store.set('devices', this.saved);
     this.draw();
   }
@@ -171,9 +230,16 @@ export class Home {
     field.type = 'password';
     $('password-eye').setAttribute('aria-pressed', false);
     box.returnValue = '';
+    // One's own phone, but maybe somebody else's computer.
+    $('password-keep').checked = store.get('keep', this.s.coarse);
     // Not at once: Safari colours what is around the page by what it sees at the edges, and would
     // keep the grey this dialog puts there.
-    box.onclose = () => box.returnValue === 'yes' && setTimeout(() => this.s.connect(d, field.value, $('password-keep').checked), 60);
+    box.onclose = () => {
+      if (box.returnValue !== 'yes') return;
+      const keep = $('password-keep').checked;
+      store.set('keep', keep);
+      setTimeout(() => this.s.connect(d, field.value, keep), 60);
+    };
     box.showModal();
     field.focus();
   }

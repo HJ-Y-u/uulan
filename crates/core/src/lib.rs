@@ -12,6 +12,7 @@ pub mod config;
 pub mod device;
 pub mod keymap;
 pub mod known;
+mod crypt;
 pub mod discovery;
 pub mod fec;
 pub mod files;
@@ -24,7 +25,6 @@ pub mod placement;
 pub mod proto;
 pub mod regions;
 pub mod second_screen;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod secure;
 pub mod session;
 pub mod session_ui;
