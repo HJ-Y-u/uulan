@@ -500,7 +500,7 @@ impl Way {
         runtime().block_on(async {
             let own = from.await?;
             let net = how_it_is(&own.ep);
-            let c = tokio::time::timeout(MEET, own.ep.connect(to.clone(), SESSION)).await;
+            let c = tokio::time::timeout(MEET, meet(&own.ep, &to)).await;
             let c = c.context(NoWay::NotThere)?.context(NoWay::NotThere)?;
             let (there, keep) = match look(&own.ep, &c, true, net).await {
                 Ok(found) => found,
@@ -533,6 +533,26 @@ impl Way {
     /// Whether it still leads there.
     pub fn open(&self) -> bool {
         self.c.close_reason().is_none()
+    }
+}
+
+/// A connection over the server, the quickest of several: one that lost packets asks again ever later.
+async fn meet(ep: &Endpoint, to: &EndpointAddr) -> Result<Connection> {
+    let t0 = Instant::now();
+    let mut all = JoinSet::new();
+    let mut next = tokio::time::interval(Duration::from_secs(3));
+    loop {
+        tokio::select! {
+            _ = next.tick() => {
+                let (ep, to) = (ep.clone(), to.clone());
+                all.spawn(async move { ep.connect(to, SESSION).await });
+            }
+            Some(one) = all.join_next() => match one? {
+                // (The question where it is may have got lost.)
+                Err(_) if !all.is_empty() || t0.elapsed() < Duration::from_secs(5) => {}
+                one => return Ok(one?),
+            },
+        }
     }
 }
 
