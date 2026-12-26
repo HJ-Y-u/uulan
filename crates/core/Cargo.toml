@@ -21,6 +21,8 @@ png = { version = "0.18", optional = true }
 # Pictures 微信输入法 made files are recognised in any encoding, and a picture's colour profile is
 # understood (srgb).
 pictures = ["dep:image", "dep:moxcms", "dep:png"]
+# 外网直连, as the viewer (the host has it in uulan-host-core).
+p2p = ["dep:uulan-p2p"]
 
 # (A browser has no sockets, and socket2 doesn't build there.)
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -30,6 +32,7 @@ spake2 = "0.4"
 ring = "0.17"
 # Sound for far viewers (opus).
 opus-pure = "0.2.7"
+uulan-p2p = { path = "../p2p", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

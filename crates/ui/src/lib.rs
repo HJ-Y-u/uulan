@@ -114,6 +114,11 @@ pub trait HostBackend: Send + Sync {
     fn has_web(&self) -> bool {
         false
     }
+    /// 允许从外网直连: whether devices that know this computer reach it from other networks. As
+    /// `set_web`: while the host is started, and after each `start`.
+    fn set_p2p(&self, _on: bool) -> Result<(), String> {
+        Ok(())
+    }
     /// Moves the second screen this computer has now to that side of its main display.
     fn move_second_screen(&self, side: Side);
     /// Whether another device can be this computer's second screen: what is missing, and the

@@ -638,6 +638,7 @@ impl MainView {
         // Sessions to addresses in neither list, then the saved devices that aren't in the list above
         // under any address, and those with a session on an address that isn't in it.
         let online: Vec<usize> = s.found.iter().filter_map(|f| s.cfg.saved_for(f, &s.found)).collect();
+        let with_door = s.with_door.clone();
         let mut recent = unlisted_sessions(&s.running, |a, p| s.found_for(a, p).is_some() || s.cfg.host(a, p).is_some());
         recent.extend(
             s.cfg
@@ -675,6 +676,9 @@ impl MainView {
                     Some(true) if is_screen_of(&h.addr, h.port) => format!("{}  ·  正在当它的副屏", target_string(&h.addr, h.port)),
                     Some(true) => format!("{}  ·  正在控制", target_string(&h.addr, h.port)),
                     Some(false) => format!("{}  ·  正在连接…", target_string(&h.addr, h.port)),
+                    None if with_door.iter().any(|(a, p)| *a == h.addr && *p == h.port) => {
+                        format!("{}  ·  不在这个局域网，可以外网直连", target_string(&h.addr, h.port))
+                    }
                     None => format!("{}  ·  离线或未响应", target_string(&h.addr, h.port)),
                 };
                 let (a, p, saved) = (h.addr.clone(), h.port, h.clone());
@@ -1401,6 +1405,7 @@ impl MainView {
             if needs_perm || warning.is_some() { (perm_block, None) } else { (None, perm_block) };
         let privacy = self.privacy_block(cx);
         let web = self.web_block(cx);
+        let p2p = self.p2p_block(cx);
         v_flex()
             .gap_5()
             .child(page_header("本机", "让其他设备控制这台电脑", None, &theme))
@@ -1443,6 +1448,7 @@ impl MainView {
                         .child(info_row("密码", pw_row, false, &theme)),
                 ),
             )
+            .child(p2p)
             .children(web)
             .child(privacy)
             .children(perm_bottom)
@@ -1452,6 +1458,27 @@ impl MainView {
                 "对方连不上时，检查 系统设置 › 网络 › 防火墙 是否阻止了传入连接。"
             }))
             .into_any_element()
+    }
+
+    /// 外网直连: the switch, and what goes over other people's servers.
+    fn p2p_block(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let s = self.state.read(cx);
+        let (wanted, error) = (s.cfg.host.p2p, s.host_p2p_error.clone());
+        let g = group(&theme).child(setting_row(
+            "允许从外网直连这台电脑",
+            Some("连过这台电脑的设备，不在同一个局域网时也能连。两边通过 iroh 的公共服务器找到对方，画面和操作不经过它；有些网络不允许直连，会连不上。".into()),
+            Switch::new("host-p2p").checked(wanted).on_click(cx.listener(|this, c: &bool, _, cx| {
+                let c = *c;
+                this.state.update(cx, |s, cx| s.set_host_p2p(c, cx));
+            })),
+            true,
+            &theme,
+        ));
+        let g = g.children(error.map(|why| {
+            div().px_4().py_3().border_t_1().border_color(theme.border).text_sm().text_color(theme.danger).child(why)
+        }));
+        v_flex().gap_2().child(section("外网直连", &theme)).child(g).into_any_element()
     }
 
     /// 网页控制: the switch, and where to go with a browser while it is on.

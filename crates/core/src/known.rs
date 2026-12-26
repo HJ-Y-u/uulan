@@ -1,7 +1,7 @@
 //! The devices this one has had encrypted sessions with (`known_devices.json`): where they were, so
 //! that nobody there can make it send the password in the clear by posing as an older uulan; and
-//! their addresses on the private network they share with this one (Tailscale and the like), so that
-//! they are found away from home too.
+//! their addresses on the private network they share with this one (Tailscale and the like), and
+//! their door for 外网直连, so that they are found away from home too.
 
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
@@ -23,6 +23,16 @@ struct Device {
     names: Vec<String>,
     /// Its addresses on private networks that reach beyond the LAN, as it told them.
     far: Vec<Ipv4Addr>,
+    door: DoorAt,
+}
+
+/// Where a device lets viewers in from other networks (`uulan_p2p::Door::address`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DoorAt {
+    /// "": it doesn't.
+    pub id: String,
+    pub relay: String,
 }
 
 /// Newest first.
@@ -31,7 +41,7 @@ struct Device {
 struct Devices(Vec<Device>);
 
 impl Devices {
-    fn met(&mut self, host: &str, addr: Ipv4Addr, port: u16, id: &str, far: &[Ipv4Addr]) {
+    fn met(&mut self, host: &str, addr: Ipv4Addr, port: u16, id: &str, far: &[Ipv4Addr], door: &DoorAt) {
         let was = self.0.iter().position(|d| d.port == port && if id.is_empty() { d.addrs.contains(&addr) } else { d.id == id });
         let mut d = was.map(|i| self.0.remove(i)).unwrap_or_default();
         // The address is this one's now.
@@ -48,6 +58,7 @@ impl Devices {
             d.names.truncate(KEEP_ADDRS);
         }
         d.far = far.iter().copied().take(KEEP_ADDRS).collect();
+        d.door = door.clone();
         self.0.insert(0, d);
         self.0.truncate(KEEP);
     }
@@ -55,6 +66,14 @@ impl Devices {
     fn encrypts(&self, host: &str, addr: Ipv4Addr, port: u16) -> bool {
         let here = |d: &Device| d.addrs.contains(&addr) || d.far.contains(&addr) || d.names.iter().any(|n| n == host);
         self.0.iter().any(|d| d.port == port && here(d))
+    }
+
+    /// `id`: the device's, if known (it may have another address since).
+    fn door(&self, host: &str, port: u16, id: &str) -> Option<DoorAt> {
+        let addr = host.parse::<Ipv4Addr>().ok();
+        let there = |d: &Device| addr.is_some_and(|a| d.addrs.contains(&a)) || d.names.iter().any(|n| n == host);
+        let it = |d: &&Device| d.port == port && if id.is_empty() { there(d) } else { d.id == id };
+        self.0.iter().find(it).map(|d| d.door.clone()).filter(|d| !d.id.is_empty())
     }
 
     /// (A device that only moved keeps its other addresses.)
@@ -99,10 +118,22 @@ fn update(f: impl FnOnce(&mut Devices)) {
 
 /// An encrypted session with the device `id` at `addr` (`host` as the user has it) began; `far`: its
 /// addresses beyond the LAN. (Nothing on this computer itself is kept: tests, tunnels.)
-pub fn met(host: &str, addr: Ipv4Addr, port: u16, id: &str, far: &[Ipv4Addr]) {
+pub fn met(host: &str, addr: Ipv4Addr, port: u16, id: &str, far: &[Ipv4Addr], door: &DoorAt) {
     if !addr.is_loopback() {
-        update(|d| d.met(host, addr, port, id, far));
+        update(|d| d.met(host, addr, port, id, far, door));
     }
+}
+
+/// How the device that the user has as `host` is reached from another network, if it can be.
+pub fn door(host: &str, port: u16) -> Option<DoorAt> {
+    let id = crate::config::Config::load().host(host, port).map(|h| h.id.clone()).unwrap_or_default();
+    load().door(host, port, &id)
+}
+
+/// Those of the saved devices that have one.
+pub fn with_door(hosts: &[crate::config::SavedHost]) -> Vec<(String, u16)> {
+    let d = load();
+    hosts.iter().filter(|h| d.door(&h.addr, h.port, &h.id).is_some()).map(|h| (h.addr.clone(), h.port)).collect()
 }
 
 /// Whether the device there was known to encrypt: then it is never spoken to without.
@@ -132,13 +163,17 @@ mod tests {
     fn devices_are_known_where_they_are_now() {
         let at = |n| Ipv4Addr::new(10, 0, 0, n);
         let far = [Ipv4Addr::new(100, 64, 0, 9)];
+        let (door, none) = (DoorAt { id: "d".into(), relay: String::new() }, DoorAt::default());
         let mut d = Devices::default();
-        d.met("10.0.0.1", at(1), 47800, "mac", &far);
+        d.met("10.0.0.1", at(1), 47800, "mac", &far, &door);
         assert!(d.encrypts("", at(1), 47800) && d.encrypts("", far[0], 47800));
         assert!(!d.encrypts("", at(1), 47900) && !d.encrypts("", at(2), 47800));
         // It got another address, and another device its old one.
-        d.met("10.0.0.2", at(2), 47800, "mac", &far);
-        d.met("pc.local", at(1), 47800, "pc", &[]);
+        d.met("10.0.0.2", at(2), 47800, "mac", &far, &door);
+        d.met("pc.local", at(1), 47800, "pc", &[], &none);
+        assert_eq!((d.door("10.0.0.2", 47800, ""), d.door("10.0.0.1", 47800, ""), d.door("pc.local", 47800, "")), (Some(door.clone()), None, None));
+        // It moved again, and only its discovery reply said so.
+        assert_eq!((d.door("10.0.0.3", 47800, "mac"), d.door("10.0.0.2", 47800, "pc")), (Some(door), None));
         assert_eq!(d.0.iter().map(|d| (d.id.as_str(), d.addrs.clone())).collect::<Vec<_>>(), [("pc", vec![at(1)]), ("mac", vec![at(2)])]);
         // By its name, whatever address that leads to now.
         assert!(d.encrypts("pc.local", at(7), 47800));

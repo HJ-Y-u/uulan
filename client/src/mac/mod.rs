@@ -161,12 +161,13 @@ fn reveal(path: &std::path::Path) {
 }
 
 /// `uulan --host`: the host without the main window, until the process is killed.
-pub fn run_host_cli(port: u16, password: &str, web: bool) -> anyhow::Result<()> {
+pub fn run_host_cli(port: u16, password: &str, web: bool, p2p: bool) -> anyhow::Result<()> {
     MacHost.start(port, password, Box::new(|peer| eprintln!("host: {}", peer.as_ref().map_or("no session", |p| p.text.as_str()))))?;
     eprintln!("uulan host listening on TCP {port}");
     if let Some(p) = host::set_web(web)? {
         eprintln!("web viewer: https://<this computer's address>:{p}/");
     }
+    host::set_p2p(p2p)?;
     unsafe { ls_run_main_loop() };
     Ok(())
 }
@@ -210,6 +211,10 @@ impl HostBackend for MacHost {
 
     fn has_web(&self) -> bool {
         uulan_web::available()
+    }
+
+    fn set_p2p(&self, on: bool) -> Result<(), String> {
+        host::set_p2p(on).map_err(|e| format!("{e:#}"))
     }
 
     fn move_second_screen(&self, side: Side) {

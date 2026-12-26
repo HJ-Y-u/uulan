@@ -403,11 +403,13 @@ pub struct HostConfig {
     pub port: u16,
     /// "允许网页控制": a browser can be the viewer too (crates/web).
     pub web: bool,
+    /// "允许从外网直连": devices that know this one reach it from other networks (crates/p2p).
+    pub p2p: bool,
 }
 
 impl Default for HostConfig {
     fn default() -> Self {
-        HostConfig { enabled: false, password: String::new(), port: crate::proto::DEFAULT_PORT, web: false }
+        HostConfig { enabled: false, password: String::new(), port: crate::proto::DEFAULT_PORT, web: false, p2p: false }
     }
 }
 

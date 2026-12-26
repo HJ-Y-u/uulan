@@ -17,7 +17,7 @@ anyhow = "1"
 socket2 = "0.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-uulan-core = { path = "../crates/core", features = ["pictures"] }
+uulan-core = { path = "../crates/core", features = ["p2p", "pictures"] }
 uulan-host-core = { path = "../crates/host-core" }
 uulan-ui = { path = "../crates/ui" }
 uulan-web = { path = "../crates/web" }

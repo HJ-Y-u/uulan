@@ -1,6 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/host-core", "crates/ui", "crates/mobile-ffi", "crates/web", "crates/web-viewer", "client"]
+members = ["crates/core", "crates/host-core", "crates/p2p", "crates/ui", "crates/mobile-ffi", "crates/web", "crates/web-viewer", "client"]
+exclude = ["vendor"]
+
+# iroh's UDP sockets on the network card itself (vendor/netwatch/README.md).
+[patch.crates-io]
+netwatch = { path = "vendor/netwatch" }
 
 [profile.release]
 opt-level = 3

@@ -1,6 +1,6 @@
 # uulan 协议 v2
 
-局域网直连；不在同一个局域网时走用户自己的虚拟局域网（Tailscale 等），不做打洞，没有中继。所有整数都是**小端**。字符串 `str8` = `u8 长度 + UTF-8 字节`。
+局域网直连；不在同一个局域网时走「外网直连」（iroh 打洞，见下文）或用户自己的虚拟局域网（Tailscale 等）。没有中继。所有整数都是**小端**。字符串 `str8` = `u8 长度 + UTF-8 字节`。
 
 - 被控端（macOS）监听 TCP `PORT`（默认 47800）、UDP `PORT+1`（媒体）和 UDP `PORT+2`（设备发现）。
 - TCP 走控制和"必须可靠"的数据（按键、鼠标按键、滚轮、光标形状、剪贴板）。
@@ -30,6 +30,19 @@ Hello（加密，密码留空）          →      解得开 = 密码对
 - 猜密码：同一个地址错 5 次后，每次要等 10 秒，之后每次翻倍，最多 10 分钟；所有公网地址加起来一小时最多 20 次。
 - 实现：`crates/core/src/secure.rs`、`crates/host-core/src/guess.rs`。网页控制端不走这一套，见下文。
 
+## 外网直连
+
+`crates/p2p`，用 [iroh](https://github.com/n0-computer/iroh)（QUIC）。两端各有一座桥，把本机端口上的 TCP 和 UDP 搬到 QUIC 连接里，上面的协议和加密都不变。
+
+- **找到对方**：被控端的 ID 是一把固定密钥（数据目录里的 `p2p-key`）的公钥，局域网里连上时随 HelloAck 告诉控制端，存在 `known_devices.json`。两端通过 iroh 的公共服务器交换地址。
+- **只走直连**：双方都等到有直连的路才开始搬数据；12 秒没有就放弃，中途断了超过 3 秒就关闭。会话内容不经过服务器。
+- **先试局域网**：控制端先连原来的地址，0.4 秒没成功就同时找外网直连，先通的那条留下。
+- **不受代理影响**：代理软件按目的地分流，会让服务器看到的地址和对方收到的不一样，打洞必然失败。所以 iroh 的 UDP 绑定在真网卡上（macOS `IP_BOUND_IF`，Windows `IP_UNICAST_IF`；iroh 1.7 没有这个设置，见 `vendor/netwatch`）；域名解析到代理的假 IP（198.18.0.0/15）时改用加密 DNS 再查一次。
+- **QUIC 连接**：`uulan/session/1` 走控制连接（一条双向流）和媒体包，`uulan/files/1` 走文件连接（每条 TCP 连接一条流）。媒体包是数据报：u8 编号（控制端的哪个 UDP 端口）+ 完整的 UDP 包，一开始就用小包（加密后最多 1224 字节），QUIC 包长从 1263 字节起。
+- **码率**：会话连接不用 QUIC 的拥塞控制，由 uulan 自己管（见「丢包恢复」）。丢包 2% 时 Cubic 和 BBR3 会把 10 Mbit/s 的画面压到 1~2 Mbit/s，延迟好几秒。文件连接用 Cubic。
+- 被控端把这样来的连接当成公网来的：必须加密，猜密码按公网算。
+- 调试：两端设 `UULAN_P2P_FAR=1` 就只走公网地址，在家里也能试；`UULAN_P2P_FAR=1 cargo test --release -p uulan-host-core --test far_link another_network -- --ignored --nocapture` 完整连一次。
+
 ## TCP 帧
 
 ```
@@ -41,7 +54,7 @@ u8  type
 | type | 方向 | 内容 |
 |---|---|---|
 | 0x01 Hello | C→H | u16 version(=2), u16 width, u16 height（0×0 = 原生分辨率）, u16 fps, u32 bitrate_kbps, u8 codec(0=H264,1=HEVC,2=都行、优先 HEVC：控制端选了「自动」且画面不大时发，被控端编 HEVC 更慢才用 H.264；旧被控端当成 0), u8 flags, u32 display_id（0 = 主显示器）, u16 pw_len, pw(utf8)，可选尾部：u16 viewport_w, u16 viewport_h（原地重连时窗口画面区的物理像素，被控端直接按这个大小开流；0×0 = 没有；旧端忽略），再可选 u16 screen_w, u16 screen_h, u16 screen_scale（控制端显示会话那块屏的像素和缩放百分比，100 = 1 倍；Mac 控制端报系统实际渲染的尺寸，缩放成「2304×1296」的 4K 屏是 4608×2592、200%；被控端自己没有可用显示器时按它建一块虚拟屏（Mac；Windows 要装系统服务），流就是这块虚拟屏的尺寸，不受请求的 width、height 限制；旧端忽略），再可选 u32 stream（视频流能力：bit3 (`CAP_REGIONS`) 局部更新（用 codec 选的编码），bit4 (`CAP_TIERS`) 七档图集，bit5 (`CAP_DUAL_ATLAS`) 同帧双图集，bit9 (`CAP_444`) 4:4:4 画布和全色度图集，bit10 (`CAP_H264_TOO`) codec = 1 是「自动」选的，被控端发不了 HEVC 的局部更新时可以改用 H.264 发（答复里的 codec 就是 0；这一位不会出现在答复里，旧被控端忽略），bit11 (`HELLO_RESUME_PRIVACY`) 原地重连，上一个会话里开着的隐私屏 / 熄屏 / 超级屏接着用，见 0x20（和视频流无关，不要局部更新时也可以单独带；不会出现在答复里，旧被控端忽略），bit14 (`CAP_SHARP_POINTER`) 指针图要原样清晰的（网页控制端用：手机上画面比收到的大；可以单独要，不会出现在答复里，旧被控端忽略），bit15 (`CAP_FEC`) 收得了修复包（`0x1C`、`0x1D`），会答 Probe（`0x1E`；不会出现在答复里，旧被控端忽略），bit16 (`CAP_OPUS`) 声音可以用 Opus（见 0x18；网页控制端不带；不会出现在答复里，旧被控端忽略）；bit5、bit9 都需同时协商 bit3、bit4；bit6..8 没有发布过，不用；带它时前面两段可选尾部也要写上，没有就填 0；旧被控端忽略），再可选 u8 会话种类（1 = 副屏）, str8 控制端设备名, str8 控制端设备 ID（见「副屏」；带它时前面三段也要写上；没有 = 远程控制。被控端没有 `CAP_SECOND_SCREEN` 时控制端收到 HelloAck 就断开，不会变成远程控制） |
-| 0x02 HelloAck | H→C | u8 status(0 ok,1 密码错,2 版本不符,3 无法开始采集（或「允许被控」关着、Hello 格式不对）,4 Windows 被控端正在锁屏 / 登录界面 / UAC 授权窗口，且没装系统服务所以采集不到)；status≠0 时后面可跟 UTF-8 原因（写给控制端用户看的整句话，控制端原样显示；旧被控端不带，旧控制端忽略）。成功时接着：u32 token, u16 udp_port, u16 width, u16 height, u16 fps, u32 bitrate_kbps, u8 codec, u8 granted_flags, u32 display_id, 显示器列表, str8 host_name, u8 os, u32 caps（被控端能力位，见 proto.rs `CAP_*`；bit10 `CAP_HEVC_REGIONS` 能发 HEVC 的局部更新，bit11 `CAP_REGIONS_ANY_CODEC` 不论编码都能发，两位一起带：旧控制端只认 bit10；bit12 `CAP_SECOND_SCREEN` 能接副屏），再可选 u32 stream（Hello 带了 stream 才有：被控端同意的视频流能力。被控端能发这种编码的局部更新（上面两位）时才同意；旧被控端只同意 HEVC，对 H.264 答 0；Hello 带了 `F_CHROMA_444` 时还要求 bit4、bit9，否则不同意，退回整幅的 4:4:4；整幅 4:4:4 只有 HEVC，H.264 的 4:4:4 只能随局部更新），再 str8 设备 ID（见「设备发现」；旧被控端不带），再 u8 地址个数 + 每个 4 字节 IPv4：离开这个局域网后还能用的地址（虚拟局域网的），控制端记下来，以后搜索设备时也问一问（旧被控端不带） |
+| 0x02 HelloAck | H→C | u8 status(0 ok,1 密码错,2 版本不符,3 无法开始采集（或「允许被控」关着、Hello 格式不对）,4 Windows 被控端正在锁屏 / 登录界面 / UAC 授权窗口，且没装系统服务所以采集不到)；status≠0 时后面可跟 UTF-8 原因（写给控制端用户看的整句话，控制端原样显示；旧被控端不带，旧控制端忽略）。成功时接着：u32 token, u16 udp_port, u16 width, u16 height, u16 fps, u32 bitrate_kbps, u8 codec, u8 granted_flags, u32 display_id, 显示器列表, str8 host_name, u8 os, u32 caps（被控端能力位，见 proto.rs `CAP_*`；bit10 `CAP_HEVC_REGIONS` 能发 HEVC 的局部更新，bit11 `CAP_REGIONS_ANY_CODEC` 不论编码都能发，两位一起带：旧控制端只认 bit10；bit12 `CAP_SECOND_SCREEN` 能接副屏），再可选 u32 stream（Hello 带了 stream 才有：被控端同意的视频流能力。被控端能发这种编码的局部更新（上面两位）时才同意；旧被控端只同意 HEVC，对 H.264 答 0；Hello 带了 `F_CHROMA_444` 时还要求 bit4、bit9，否则不同意，退回整幅的 4:4:4；整幅 4:4:4 只有 HEVC，H.264 的 4:4:4 只能随局部更新），再 str8 设备 ID（见「设备发现」；旧被控端不带），再 u8 地址个数 + 每个 4 字节 IPv4：离开这个局域网后还能用的地址（虚拟局域网的），控制端记下来，以后搜索设备时也问一问（旧被控端不带），再 str8 外网直连的 ID、str8 iroh 服务器的网址（没打开「允许从外网直连」时都是空；旧被控端不带） |
 | 0x03 Key | C→H | u16 scancode（PC Set-1，扩展键高字节 0xE0，如 0xE04B=←）, u8 flags(bit0=按下, bit1=自动重复) |
 | 0x04 MouseButton | C→H | u8 button(0左 1右 2中 3X1 4X2), u8 flags(bit0=按下, bit1=在当前位置按，忽略 x/y——游戏模式), u16 x, u16 y（0..65535 归一化） |
 | 0x05 Scroll | C→H | i16 dx, i16 dy（单位 1/120 格，dy>0 向上）, u8 flags（bit0=连续滚动：触控板、触摸屏手指拖动、控制端已经平滑过的滚轮，不是一格一格的鼠标滚轮。Mac 被控端给这种滚动打上 Mos 自己的"已平滑"标记，Mos 不再二次平滑放大；滚轮格照常交给 Mos。bit1=手指已离开触控板、靠惯性继续的那一段，和 bit0 一起带。Windows 被控端上指针下面是游戏时，连续滚动攒够一格才发一格、不要惯性：游戏大多按滚轮消息的条数算，每一小步都会当成一整格。旧控制端不带这个字节，按滚轮处理；旧被控端忽略它） |

@@ -79,6 +79,15 @@ struct Held {
     going: Option<Arc<Over>>,
 }
 
+/// What a tunnel on this computer is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Through {
+    /// A web page's: the web gateway (crates/web).
+    Web,
+    /// 外网直连 (crates/p2p).
+    Door,
+}
+
 pub struct Server {
     pub opts: Options,
     pub host: Arc<dyn Host>,
@@ -92,7 +101,8 @@ pub struct Server {
     current: Mutex<Option<Arc<Session>>>,
     /// Viewers that come through a tunnel on this computer (`tunnel`): the tunnel's end of the
     /// connection, and where the viewer is.
-    tunnels: Mutex<HashMap<SocketAddr, SocketAddr>>,
+    tunnels: Mutex<HashMap<SocketAddr, (SocketAddr, Through)>>,
+    pub(crate) doorway: crate::door::Doorway,
     /// Whether the newest session has let go of everything.
     last: Mutex<Option<Arc<Over>>>,
     held: Mutex<Held>,
@@ -122,6 +132,7 @@ impl Server {
             off_reason: Mutex::new(reason::host_off(who)),
             current: Mutex::new(None),
             tunnels: Mutex::default(),
+            doorway: Default::default(),
             last: Mutex::new(None),
             held: Mutex::default(),
             guesses: Mutex::default(),
@@ -175,12 +186,16 @@ impl Server {
     /// Connections from `local`, a port of this computer, are really `viewer`'s: a web page, which can't
     /// open them itself (the web gateway, crates/web). Until the value returned is dropped.
     pub fn tunnel(self: &Arc<Self>, local: SocketAddr, viewer: SocketAddr) -> Tunnel {
-        self.tunnels.lock().unwrap().insert(local, viewer);
+        self.tunnel_through(local, viewer, Through::Web)
+    }
+
+    pub(crate) fn tunnel_through(self: &Arc<Self>, local: SocketAddr, viewer: SocketAddr, how: Through) -> Tunnel {
+        self.tunnels.lock().unwrap().insert(local, (viewer, how));
         Tunnel { server: self.clone(), local }
     }
 
     /// The viewer behind a connection from `peer`, if that is a tunnel.
-    pub(crate) fn behind(&self, peer: SocketAddr) -> Option<SocketAddr> {
+    pub(crate) fn behind(&self, peer: SocketAddr) -> Option<(SocketAddr, Through)> {
         self.tunnels.lock().unwrap().get(&peer).copied()
     }
 

@@ -96,6 +96,13 @@ impl uulan_ui::HostBackend for WinHost {
         uulan_web::available()
     }
 
+    fn set_p2p(&self, on: bool) -> Result<(), String> {
+        let g = self.server.lock().unwrap();
+        // (The system host does as the saved settings say.)
+        let Some(s) = g.as_ref() else { return Ok(()) };
+        s.set_p2p(on, &app_dir().unwrap_or_else(std::env::temp_dir)).map_err(|e| format!("{e:#}"))
+    }
+
     fn disconnect(&self) {
         if let Some(s) = self.server.lock().unwrap().as_ref() {
             return s.disconnect();

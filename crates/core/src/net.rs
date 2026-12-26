@@ -134,6 +134,10 @@ pub struct SessionInfo {
     pub encrypted: bool,
     /// The host's addresses on private networks that reach beyond the LAN (HelloAck trailer).
     pub far: Vec<std::net::Ipv4Addr>,
+    /// Its door for viewers from other networks, if it has one.
+    pub door: crate::known::DoorAt,
+    /// This session goes through that door.
+    pub p2p: bool,
 }
 
 impl SessionInfo {
@@ -211,7 +215,7 @@ pub struct Closer {
     coming_back: bool,
     /// Lives as long as the connection.
     #[cfg(not(target_arch = "wasm32"))]
-    _link: Option<crate::testlink::Link>,
+    _by: By,
 }
 
 impl Closer {
@@ -1041,6 +1045,21 @@ const NOT_ENCRYPTED: &str = "对方的 uulan 版本较旧，不支持加密。�
 const ENCRYPTION_GONE: &str = "这台电脑以前是加密连接的，这次却不支持加密，可能有别的电脑占用了它的地址。\
      为了不泄露密码，这次没有连接。如果对方确实换回了旧版 uulan，把它从设备列表里删掉再连";
 
+/// The host is there and says no (for the user).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct Refused(String);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::error::Error for Refused {}
+
 /// Agrees with the host on keys, from the password. None: a host from before encryption, which closed
 /// the connection.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1052,7 +1071,7 @@ fn exchange_keys(tcp: &mut TcpStream, password: &str) -> Result<Option<crate::se
     use io::ErrorKind::*;
     match answer {
         Ok((T_SECURE, theirs)) => half.finish(&theirs).map(Some).ok_or_else(|| anyhow!(SHORT_HELLO_ACK)),
-        Ok((T_HELLO_ACK, b)) if b.first().is_some_and(|s| *s != 0) => bail!("{}", crate::session::hello_refused(b[0], &b[1..])),
+        Ok((T_HELLO_ACK, b)) if b.first().is_some_and(|s| *s != 0) => bail!(Refused(crate::session::hello_refused(b[0], &b[1..]).to_string())),
         Ok(_) => bail!(SHORT_HELLO_ACK),
         Err(e) if matches!(e.kind(), UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe) => Ok(None),
         Err(e) if matches!(e.kind(), TimedOut | WouldBlock) => bail!(HELLO_ACK_TIMEOUT),
@@ -1168,6 +1187,8 @@ impl SessionInfo {
                 dual_atlas: false,
                 encrypted: false,
                 far: Vec::new(),
+                door: Default::default(),
+                p2p: false,
             };
             let granted = r.u8()?;
             info.audio = granted & F_AUDIO != 0;
@@ -1189,6 +1210,7 @@ impl SessionInfo {
                 let Some(&[a, b, c, d]) = r.bytes(4) else { break };
                 info.far.push(std::net::Ipv4Addr::new(a, b, c, d));
             }
+            info.door = crate::known::DoorAt { id: r.str8().unwrap_or_default(), relay: r.str8().unwrap_or_default() };
             use crate::regions::{CAP_444, CAP_DUAL_ATLAS, CAP_REGIONS, CAP_TIERS};
             let needed = CAP_REGIONS | CAP_TIERS | if info.chroma_444 { CAP_444 } else { 0 };
             info.regions = stream & needed == needed;
@@ -1261,41 +1283,121 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     connect_over(host, port, p, crate::testlink::Spec::from_env())
 }
 
-/// `connect`; `link`: through a stand-in for a far link (tests, UULAN_LINK).
+/// How the host is reached, if not simply at its address. Lives as long as the connection.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn connect_over(host: &str, port: u16, p: &Params, link: Option<crate::testlink::Spec>) -> Result<Client> {
-    let link = link.map(crate::testlink::Link::new);
-    let addr = (host, port)
-        .to_socket_addrs()
-        .ok()
-        .and_then(|mut a| a.find(|a| a.is_ipv4()))
-        .ok_or_else(|| anyhow!(crate::session::host_not_found(host)))?;
-    let real = addr;
-    let addr = link.as_ref().map_or(Ok(addr), |l| l.tcp(addr))?;
+enum By {
+    Address,
+    /// A stand-in for a far link.
+    Link(crate::testlink::Link),
+    #[cfg(feature = "p2p")]
+    Way(uulan_p2p::Way),
+}
+
+/// The control connection to a host, with the keys agreed on (None: an older host).
+#[cfg(not(target_arch = "wasm32"))]
+struct Reached {
+    tcp: TcpStream,
+    keys: Option<crate::secure::Keys>,
+    /// What `tcp` is connected to.
+    addr: SocketAddr,
+    /// The host's address, if that is how it was reached.
+    ip: Option<std::net::Ipv4Addr>,
+    by: By,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn open_control(addr: SocketAddr) -> Result<TcpStream> {
     // Shown to the user as is (every viewer).
-    let open = || -> Result<TcpStream> {
-        let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
-            .map_err(|e| anyhow!(crate::session::connect_failed(addr, &e)))?;
-        tcp.set_nodelay(true)?;
-        Ok(tcp)
-    };
-    let mut tcp = open()?;
-    let keys = exchange_keys(&mut tcp, &p.password)?;
-    let real_ip = match real.ip() {
-        IpAddr::V4(ip) => ip,
-        IpAddr::V6(_) => bail!(crate::session::host_not_found(host)),
-    };
+    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| anyhow!(crate::session::connect_failed(addr, &e)))?;
+    tcp.set_nodelay(true)?;
+    Ok(tcp)
+}
+
+/// At its address.
+#[cfg(not(target_arch = "wasm32"))]
+fn reach(host: &str, port: u16, password: &str, link: Option<crate::testlink::Spec>) -> Result<Reached> {
+    let link = link.map(crate::testlink::Link::new);
+    let real = (host, port).to_socket_addrs().ok().and_then(|mut a| a.find(|a| a.is_ipv4()));
+    let Some((real, IpAddr::V4(ip))) = real.map(|a| (a, a.ip())) else { bail!(crate::session::host_not_found(host)) };
+    let addr = link.as_ref().map_or(Ok(real), |l| l.tcp(real))?;
+    let mut tcp = open_control(addr)?;
+    let keys = exchange_keys(&mut tcp, password)?;
     if keys.is_none() {
         // An older host. The password goes to it in the clear, so not where others could be listening
         // or posing as it.
-        if crate::known::encrypts(host, real_ip, port) {
+        if crate::known::encrypts(host, ip, port) {
             bail!(ENCRYPTION_GONE);
         }
-        if crate::discovery::is_public(real_ip) {
+        if crate::discovery::is_public(ip) {
             bail!(NOT_ENCRYPTED);
         }
-        tcp = open()?;
+        tcp = open_control(addr)?;
     }
+    Ok(Reached { tcp, keys, addr, ip: Some(ip), by: link.map_or(By::Address, By::Link) })
+}
+
+/// Through its door, from another network.
+#[cfg(feature = "p2p")]
+fn reach_door(door: &crate::known::DoorAt, password: &str) -> Result<Reached> {
+    let way = uulan_p2p::Way::find(&door.id, &door.relay).inspect_err(|e| crumb(&format!("p2p: {e:#}")))?;
+    crumb(&format!("p2p: a straight way to {} after {} ms", way.there, way.took.as_millis()));
+    let mut tcp = open_control(way.tcp)?;
+    let Some(keys) = exchange_keys(&mut tcp, password)? else { bail!(HELLO_ACK_CLOSED) };
+    Ok(Reached { tcp, keys: Some(keys), addr: way.tcp, ip: None, by: By::Way(way) })
+}
+
+/// How much longer than on a LAN the host may take before its door is tried too.
+#[cfg(feature = "p2p")]
+const HERE_FIRST: Duration = Duration::from_millis(400);
+
+/// Neither here nor from afar.
+#[cfg(feature = "p2p")]
+const NO_WAY: &str = "没有连上：对方不在这个局域网里，从外网也没能直接连通。\
+     请确认对方电脑开着，并且打开了「允许从外网直连」；都没问题的话，就是两边的网络不允许直连，换个网络（比如手机热点）再试";
+
+/// At its address, or through its door if that doesn't lead there: whichever is first.
+#[cfg(feature = "p2p")]
+fn reach_either(host: &str, port: u16, password: &str, door: crate::known::DoorAt) -> Result<Reached> {
+    let (tx, rx) = channel();
+    let (host, pw, tx2) = (host.to_string(), password.to_string(), tx.clone());
+    std::thread::Builder::new().name("reach-here".into()).spawn(move || {
+        let _ = tx2.send(reach(&host, port, &pw, None));
+    })?;
+    let mut left = 2;
+    match rx.recv_timeout(HERE_FIRST) {
+        Ok(Ok(r)) => return Ok(r),
+        Ok(Err(e)) if e.is::<Refused>() => return Err(e),
+        Ok(Err(_)) => left = 1,
+        Err(_) => {}
+    }
+    let pw = password.to_string();
+    std::thread::Builder::new().name("reach-door".into()).spawn(move || {
+        let _ = tx.send(reach_door(&door, &pw));
+    })?;
+    for _ in 0..left {
+        match rx.recv()? {
+            Ok(r) => return Ok(r),
+            Err(e) if e.is::<Refused>() => return Err(e),
+            Err(_) => {}
+        }
+    }
+    bail!(NO_WAY)
+}
+
+/// `connect`; `link`: through a stand-in for a far link (tests, UULAN_LINK).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn connect_over(host: &str, port: u16, p: &Params, link: Option<crate::testlink::Spec>) -> Result<Client> {
+    #[cfg(feature = "p2p")]
+    if let Some(door) = crate::known::door(host, port).filter(|_| link.is_none()) {
+        return start(host, port, p, reach_either(host, port, &p.password, door)?);
+    }
+    start(host, port, p, reach(host, port, &p.password, link)?)
+}
+
+/// The session with a host that was reached.
+#[cfg(not(target_arch = "wasm32"))]
+fn start(host: &str, port: u16, p: &Params, r: Reached) -> Result<Client> {
+    let Reached { tcp, keys, addr, ip: real_ip, by } = r;
     let (seal, unseal) = keys.as_ref().map(|k| k.control(crate::secure::Side::Viewer)).unzip();
     let mut tcp_out = crate::wire::MsgOut::new(tcp.try_clone()?, seal);
     let mut tcp_in = crate::wire::MsgIn::new(tcp.try_clone()?, unseal);
@@ -1314,7 +1416,9 @@ pub fn connect_over(host: &str, port: u16, p: &Params, link: Option<crate::testl
     if let Some(k) = &keys {
         info.encrypted = true;
         crate::secure::session_started(info.token, k);
-        crate::known::met(host, real_ip, port, &info.host_id, &info.far);
+        if let Some(ip) = real_ip {
+            crate::known::met(host, ip, port, &info.host_id, &info.far, &info.door);
+        }
     }
 
     let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
@@ -1329,14 +1433,22 @@ pub fn connect_over(host: &str, port: u16, p: &Params, link: Option<crate::testl
     sock.bind(&SocketAddr::from(([0, 0, 0, 0], 0)).into())?;
     let udp: UdpSocket = sock.into();
     udp.set_read_timeout(Some(Duration::from_millis(2)))?;
-    let host_udp = SocketAddr::new(real.ip(), info.udp_port);
-    let host_udp = link.as_ref().map_or(Ok(host_udp), |l| l.udp(host_udp))?;
+    let host_udp = SocketAddr::new(real_ip.map_or(addr.ip(), IpAddr::V4), info.udp_port);
+    let host_udp = match &by {
+        By::Address => host_udp,
+        By::Link(l) => l.udp(host_udp)?,
+        #[cfg(feature = "p2p")]
+        By::Way(w) => {
+            info.p2p = true;
+            w.udp
+        }
+    };
 
     let stats = info.new_stats();
     let audio = Arc::new(AudioQueue::default());
     let stop = Arc::new(AtomicBool::new(false));
     let (tcp_tx, tcp_rx) = channel::<Vec<u8>>();
-    let closer = Closer { stop: stop.clone(), tcp: tcp.try_clone()?, tcp_tx: tcp_tx.clone(), coming_back: false, _link: link };
+    let closer = Closer { stop: stop.clone(), tcp: tcp.try_clone()?, tcp_tx: tcp_tx.clone(), coming_back: false, _by: by };
     let unsent = Arc::new(AtomicU32::new(0));
     let to_send = unsent.clone();
     std::thread::Builder::new().name("tcp-tx".into()).spawn(move || {
@@ -1407,7 +1519,7 @@ pub fn connect_over(host: &str, port: u16, p: &Params, link: Option<crate::testl
     let (mut rx, frame_rx) = UdpRx::new(out, host_udp.ip(), info.token, info.telemetry, input.clone(), audio.clone(), stop, notices);
     rx.regions = info.regions;
     // (A tunnel between private networks has room for 1280 bytes, and tells nobody.)
-    let tunnel = crate::discovery::is_overlay(real_ip) || crate::discovery::is_public(real_ip);
+    let tunnel = real_ip.is_none_or(|ip| crate::discovery::is_overlay(ip) || crate::discovery::is_public(ip));
     if tunnel || std::env::var_os("UULAN_SMALL_PACKETS").is_some() || SMALL_PACKET_HOSTS.lock().unwrap().contains(&addr.ip()) {
         rx.ask_small_packets(now_us());
     }

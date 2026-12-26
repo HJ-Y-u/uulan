@@ -1,0 +1,58 @@
+//! iroh's packets go out of the network card itself, past proxies (Surge, Clash and the like) that
+//! take over the routes: these send each packet on by where it goes, so the other computer would see
+//! another address than the one iroh found out, and the way through the routers would never open.
+
+use netwatch::{BindOptions, IpFamily, SocketRef};
+use std::io;
+use std::sync::Once;
+
+/// Every UDP socket iroh opens from now on (each time anew: the card may have changed).
+pub fn use_it() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        netwatch::set_default_bind_options(BindOptions::new().configure_socket(|s, family| match index() {
+            Some(card) => bind(&s, family, card),
+            None => Ok(()),
+        }));
+    });
+}
+
+/// The card that leads to the internet. None: only something virtual does (a VPN), so as the system
+/// decides.
+fn index() -> Option<u32> {
+    let real = |i: &netdev::Interface| i.is_up() && i.is_physical() && i.gateway.is_some() && !i.ipv4.is_empty();
+    if let Some(i) = netdev::get_default_interface().ok().filter(real) {
+        return Some(i.index);
+    }
+    netdev::get_interfaces().into_iter().find(real).map(|i| i.index)
+}
+
+#[cfg(target_vendor = "apple")]
+fn bind(s: &SocketRef<'_>, family: IpFamily, card: u32) -> io::Result<()> {
+    let (s, card) = (socket2::SockRef::from(s), std::num::NonZeroU32::new(card));
+    match family {
+        IpFamily::V4 => s.bind_device_by_index_v4(card),
+        IpFamily::V6 => s.bind_device_by_index_v6(card),
+    }
+}
+
+#[cfg(windows)]
+fn bind(s: &SocketRef<'_>, family: IpFamily, card: u32) -> io::Result<()> {
+    use std::os::windows::io::{AsRawSocket, AsSocket};
+    use windows::Win32::Networking::WinSock::{setsockopt, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, IP_UNICAST_IF, SOCKET};
+    // (Only the IPv4 one is in network byte order.)
+    let (level, name, card) = match family {
+        IpFamily::V4 => (IPPROTO_IP.0, IP_UNICAST_IF, card.to_be()),
+        IpFamily::V6 => (IPPROTO_IPV6.0, IPV6_UNICAST_IF, card),
+    };
+    let raw = SOCKET(s.as_socket().as_raw_socket() as usize);
+    match unsafe { setsockopt(raw, level, name, Some(&card.to_ne_bytes())) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+#[cfg(not(any(target_vendor = "apple", windows)))]
+fn bind(_: &SocketRef<'_>, _: IpFamily, _: u32) -> io::Result<()> {
+    Ok(())
+}

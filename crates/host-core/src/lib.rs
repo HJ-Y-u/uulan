@@ -22,6 +22,7 @@
 //! - [`telemetry_log`]: the JSONL log of every interval and change (for tuning and the self-test).
 
 pub mod adapt;
+mod door;
 mod guess;
 pub mod hello;
 mod inject;
