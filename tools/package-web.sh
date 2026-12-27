@@ -6,7 +6,9 @@ cd "$(dirname "$0")/.."
 target=${CARGO_TARGET_DIR:-$PWD/target}/web-viewer
 out=dist/web
 
-(cd crates/web-viewer && env -u CARGO_TARGET_DIR cargo build --lib --profile web --target wasm32-unknown-unknown --target-dir "$target")
+# (Everybody gets it: no paths of this computer in there.)
+paths="target.wasm32-unknown-unknown.rustflags=['--remap-path-prefix=$PWD=uulan', '--remap-path-prefix=$HOME=home']"
+(cd crates/web-viewer && env -u CARGO_TARGET_DIR cargo build --lib --profile web --target wasm32-unknown-unknown --target-dir "$target" --config "$paths")
 rm -rf "$out"
 mkdir -p "$out"
 cp crates/web/page/* crates/web/site/* "$out/"
@@ -22,5 +24,6 @@ files=$(cd "$out" && ls | grep -v '^sw\.js$' | sed "s/.*/'&'/" | paste -sd, -)
 version=$(cat "$out"/* | shasum -a 256 | cut -c1-16)
 perl -pi -e "s|'VERSION'|'uulan-$version'|; s|\\['FILES'\\]|['./',$files]|" "$out/sw.js"
 grep -q "$version" "$out/sw.js" && grep -q "viewer.wasm" "$out/sw.js"
+! grep -qF "$HOME" "$out"/* || { echo "a path of this computer is in $out" >&2; exit 1; }
 touch "$out/.nojekyll"
 du -sh "$out"
