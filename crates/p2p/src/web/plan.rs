@@ -99,7 +99,10 @@ pub async fn round(hub: &Arc<Hub>, ep: &Endpoint, page: &Page, round: u8, any: O
     };
     let how = match theirs {
         Theirs::Silent => "no UDP there".into(),
-        _ => format!("{} here, {} there", Theirs::from(&net).name(), theirs.name()),
+        _ => {
+            let ips: HashSet<_> = page.own.iter().chain(&page.seen).filter(|a| fine(a)).map(SocketAddr::ip).collect();
+            format!("{} here, {} there ({} addresses)", Theirs::from(&net).name(), theirs.name(), ips.len())
+        }
     };
     // (Every other time as far as they go: somebody on the way may mind the others, or the router that
     // counts is farther away.)

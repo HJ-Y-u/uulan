@@ -206,6 +206,8 @@ class Talk {
 class Probe {
   constructor(stun, certificates, through) {
     this.seen = [];
+    // (Some servers answer over both: two addresses of one connection would look like changing ports.)
+    const six = stun === STUN_6;
     this.began = performance.now();
     this.pc = new RTCPeerConnection({ certificates, bundlePolicy: 'max-bundle', iceServers: stun.length ? [{ urls: stun.map((s) => `stun:${s}`) }] : [] });
     // (Its numbers are said on both sides, not agreed on. This one only makes there be something.)
@@ -215,7 +217,7 @@ class Probe {
       if (c === null) this.complete = true;
       if (!c?.candidate) return;
       const [, , proto, , address, port, , type] = c.candidate.split(' ');
-      if (type !== 'srflx' || proto.toLowerCase() !== 'udp') return;
+      if (type !== 'srflx' || proto.toLowerCase() !== 'udp' || address.includes(':') !== six) return;
       const at = address.includes(':') ? `[${address}]:${port}` : `${address}:${port}`;
       this.first ??= performance.now();
       if (!this.seen.includes(at)) this.seen.push(at);
