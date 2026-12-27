@@ -13,7 +13,7 @@ const LEN: usize = 12;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Code {
     digits: [u8; LEN],
-    /// https://… (`config::check_server`); "": iroh's.
+    /// Where the computer is met besides iroh's servers: https://… (`config::check_server`), or "".
     pub server: String,
 }
 

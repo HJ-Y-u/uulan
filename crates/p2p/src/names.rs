@@ -58,7 +58,12 @@ impl Resolver for Names {
     fn lookup_txt(&self, host: String) -> Answer<TxtRecordData> {
         let me = self.clone();
         Box::pin(async move {
-            let all: Vec<_> = me.usual.lookup_txt(host, WAIT).await?.collect();
+            // (Some routers and proxies answer nothing but addresses.)
+            let all: Vec<_> = match me.usual.lookup_txt(host.clone(), WAIT / 2).await {
+                Ok(all) => all.collect(),
+                Err(e @ DnsError::NxDomain { .. }) => return Err(e),
+                Err(_) => me.encrypted.lookup_txt(host, WAIT).await?.collect(),
+            };
             Ok(Box::new(all.into_iter()) as BoxIter<_>)
         })
     }

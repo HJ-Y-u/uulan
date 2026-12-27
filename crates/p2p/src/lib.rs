@@ -1,7 +1,7 @@
 //! 外网直连: a session between two computers behind different routers, straight from one to the other.
-//! iroh finds the way through the routers; for that the two exchange their addresses over a server,
-//! iroh's public ones or one's own (iroh-relay). Nothing of the session goes over that: without a
-//! straight way there is no connection.
+//! iroh finds the way through the routers; for that the two exchange their addresses over a server:
+//! iroh's public ones, and one's own (iroh-relay) beside them. Nothing of the session goes over that:
+//! without a straight way there is no connection.
 //!
 //! Both ends are bridges to ports of their own computer, so uulan's protocol, encryption included, is
 //! the same as on a LAN: the viewer connects to the `Way`'s ports, and the `Door` connects to the
@@ -12,6 +12,7 @@ mod card;
 mod names;
 mod ports;
 mod punch;
+mod servers;
 mod stun;
 mod tcp;
 #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
@@ -20,6 +21,7 @@ mod web;
 use anyhow::{anyhow, bail, Context, Result};
 use iroh::endpoint::transports::{FourTuple, PathSelection, PathSelectionContext, PathSelector};
 use iroh::endpoint::{presets, ConnectOptions, Connection, Controller, ControllerFactory, Incoming, QuicTransportConfig, RecvStream, SendStream};
+use iroh::dns::DnsResolver;
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr, Watcher};
 use std::any::Any;
 use std::collections::HashMap;
@@ -30,8 +32,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 use tokio::runtime::Runtime;
-use tokio::sync::{oneshot, OnceCell};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::sync::{oneshot, watch, OnceCell};
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 
 /// The control connection and the packets.
 const SESSION: &[u8] = b"uulan/session/1";
@@ -40,6 +42,12 @@ const FILES: &[u8] = b"uulan/files/1";
 
 /// How long the two may take to meet at the server: packets to one abroad get lost a lot.
 const MEET: Duration = Duration::from_secs(20);
+/// One's own server has so long before iroh's are asked too.
+const HEAD_START: Duration = Duration::from_millis(600);
+/// How often the host looks where its own servers are now (a record is asked for again only when its
+/// time is over), and when nobody could tell.
+const LOOK_AGAIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+const NOT_TOLD: Duration = Duration::from_secs(10);
 /// And then to find a straight way.
 const FIND: Duration = Duration::from_secs(30);
 /// How long a connection lasts without one (a computer changing networks).
@@ -130,27 +138,24 @@ pub fn id_of(key: [u8; 32]) -> String {
     SecretKey::from_bytes(&key).public().to_string()
 }
 
-/// The server where two computers find each other.
+/// Where an endpoint is found.
 #[derive(Clone, Debug, PartialEq)]
 enum Meet {
-    /// iroh's public ones, each computer at the nearest; which one that is, is looked up there too.
+    /// At iroh's public servers, each computer at the nearest; which one that is, is looked up there too.
     Public,
-    /// This one, and nothing of iroh's.
-    At(RelayUrl),
+    /// At the nearest of these, and nothing of iroh's.
+    At(Vec<RelayUrl>),
     #[cfg(test)]
     Nowhere,
 }
 
-impl Meet {
-    /// `server`: https://…; "": iroh's.
-    fn new(server: &str) -> Result<Meet> {
-        if server.is_empty() {
-            return Ok(Meet::Public);
-        }
-        let url: RelayUrl = server.parse().map_err(|e| anyhow!("{server}: {e:#}"))?;
-        let iroh = url.host_str().is_some_and(|h| h.trim_end_matches('.').ends_with(".iroh.link"));
-        Ok(if iroh { Meet::Public } else { Meet::At(url) })
-    }
+/// `server`, as from `Door::address`: which of iroh's the computer is at, if it says that; and the
+/// place besides those.
+fn places(server: &str) -> Result<(Option<RelayUrl>, Option<RelayUrl>)> {
+    let url = |s: &str| if s.is_empty() { Ok(None) } else { s.parse::<RelayUrl>().map(Some).map_err(|e| anyhow!("{s}: {e:#}")) };
+    let said = url(server)?;
+    let irohs = said.as_ref().and_then(|u| u.host_str()).is_none_or(|h| h.trim_end_matches('.').ends_with(".iroh.link"));
+    Ok(if irohs { (said, url(servers::OURS)?) } else { (None, said) })
 }
 
 /// Of the ways there are, the quickest straight one; never a relay.
@@ -199,7 +204,7 @@ async fn endpoint(key: SecretKey, meet: &Meet, ways: Straight, host: bool) -> Re
     card::use_it();
     let mut b = match meet {
         Meet::Public => Endpoint::builder(presets::N0),
-        Meet::At(url) => Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Custom(url.clone().into())),
+        Meet::At(all) => Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Custom(all.iter().cloned().collect())),
         #[cfg(test)]
         Meet::Nowhere => Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled),
     };
@@ -224,33 +229,36 @@ fn straight(c: &Connection) -> Option<SocketAddr> {
     })
 }
 
-/// Whether two computers can find each other at `server` (https://…). Err: what is wrong with it, for
-/// the user.
-pub fn try_server(server: &str) -> Result<(), &'static str> {
-    const NO_ANSWER: &str = "连不上这个服务器，请检查地址和证书";
+/// What stands behind `server` (https://…), and whether two computers can find each other there. Err:
+/// what is wrong with it, for the user.
+pub fn try_server(server: &str) -> Vec<(String, Result<(), &'static str>)> {
+    let Ok(server) = server.parse::<RelayUrl>() else { return vec![(server.into(), Err(NO_ANSWER))] };
     runtime().block_on(async {
-        let url = server.parse().map_err(|_| NO_ANSWER)?;
-        let ep = endpoint(SecretKey::generate(), &Meet::At(url), Straight::Any, false).await.map_err(|_| NO_ANSWER)?;
-        let tried = async {
-            if tokio::time::timeout(Duration::from_secs(8), ep.online()).await.is_err() {
-                let denied = ep.home_relay_status().get().iter().any(|s| s.auth_denied_reason().is_some());
-                return Err(if denied { "这个服务器不让 uulan 使用" } else { NO_ANSWER });
-            }
-            // The server tells a computer its public address too, if STUN can't.
-            let mut report = ep.net_report();
-            let end = Instant::now() + Duration::from_secs(6);
-            while !(ep.addr().ip_addrs().any(stun::public) || report.get().is_some_and(|r| r.has_udp())) {
-                if Instant::now() > end {
-                    return Err("查不到本机的公网地址，没法直连。请在服务器的防火墙里放行 UDP 7842，或者换个网络");
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            Ok(())
+        let all = servers::behind(&names::resolver(), &server).await.unwrap_or_else(|| vec![server.clone()]);
+        let itself = all == [server.clone()];
+        let tried = all.into_iter().map(|s| (servers::shown(&s), tokio::spawn(try_one(s)))).collect::<Vec<_>>();
+        let mut out = Vec::new();
+        for (name, one) in tried {
+            let works = one.await.unwrap_or(Err(NO_ANSWER));
+            let nothing = itself && server.domain().is_some() && works == Err(NO_ANSWER);
+            out.push((name, if nothing { Err("没查到 TXT 记录，也连不上这个服务器") } else { works }));
         }
-        .await;
-        ep.close().await;
-        tried
+        out
     })
+}
+
+const NO_ANSWER: &str = "连不上，请检查地址、端口和证书";
+
+async fn try_one(server: RelayUrl) -> Result<(), &'static str> {
+    let ep = endpoint(SecretKey::generate(), &Meet::At(vec![server]), Straight::Any, false).await.map_err(|_| NO_ANSWER)?;
+    let works = if tokio::time::timeout(Duration::from_secs(8), ep.online()).await.is_ok() {
+        Ok(())
+    } else {
+        let denied = ep.home_relay_status().get().iter().any(|s| s.auth_denied_reason().is_some());
+        Err(if denied { "这个服务器不让 uulan 使用" } else { NO_ANSWER })
+    };
+    ep.close().await;
+    works
 }
 
 async fn until_straight(c: &Connection, within: Duration) -> Option<SocketAddr> {
@@ -352,52 +360,71 @@ pub trait Inside: Send + Sync + 'static {
     fn log(&self, line: &str);
 }
 
+/// Those a host has let in, by whichever endpoint.
+#[derive(Clone)]
+struct Guests {
+    inside: Arc<dyn Inside>,
+    now: Arc<AtomicUsize>,
+}
+
+impl Guests {
+    async fn come(self, ep: Endpoint) {
+        while let Some(i) = ep.accept().await {
+            if self.now.load(Relaxed) >= VIEWERS {
+                i.refuse();
+                continue;
+            }
+            self.now.fetch_add(1, Relaxed);
+            let (ep, me) = (ep.clone(), self.clone());
+            tokio::spawn(async move {
+                let from = i.remote_addr();
+                if let Err(why) = let_in(&ep, i, &me.inside).await {
+                    me.inside.log(&format!("p2p: {from:?}: {why:#}"));
+                }
+                me.now.fetch_sub(1, Relaxed);
+            });
+        }
+    }
+}
+
 /// Lets viewers in that come straight from elsewhere, until it is dropped.
 pub struct Door {
     ep: Endpoint,
-    meet: Meet,
+    /// `open`'s, if it is none of iroh's.
+    server: Option<RelayUrl>,
+    beside: Option<AbortHandle>,
     /// The same for web pages.
     #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     _pages: Option<web::Pages>,
 }
 
 impl Door {
-    /// `key`: this computer's; others find it by its `id_of`. `server`:
-    /// where they find it (https://…; "": iroh's public ones).
+    /// `key`: this computer's; others find it by its `id_of`. `server`: where they find it besides
+    /// iroh's public ones (https://…, also a name with others behind it: `servers`), or "".
     pub fn open(key: [u8; 32], server: &str, inside: Arc<dyn Inside>) -> Result<Door> {
-        Door::with(key, inside, Meet::new(server)?, Straight::wanted())
+        let (_, own) = places(server)?;
+        let mut door = Door::with(key, inside, Meet::Public, own.clone(), Straight::wanted())?;
+        door.server = own.filter(|_| !server.is_empty());
+        Ok(door)
     }
 
-    fn with(key: [u8; 32], inside: Arc<dyn Inside>, meet: Meet, ways: Straight) -> Result<Door> {
-        let ep = runtime().block_on(endpoint(SecretKey::from_bytes(&key), &meet, ways, true))?;
+    fn with(key: [u8; 32], inside: Arc<dyn Inside>, meet: Meet, own: Option<RelayUrl>, ways: Straight) -> Result<Door> {
+        let (_on, secret) = (runtime().enter(), SecretKey::from_bytes(&key));
+        let ep = runtime().block_on(endpoint(secret.clone(), &meet, ways, true))?;
+        let (tell, at) = watch::channel(Vec::new());
         #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
-        let pages = {
-            let _on = runtime().enter();
-            let pages = web::open(&key, ep.clone(), meet.clone(), ways, inside.clone());
-            pages.inspect_err(|e| inside.log(&format!("web: no pages from elsewhere: {e:#}"))).ok()
-        };
-        let e = ep.clone();
-        runtime().spawn(async move {
-            let inside_now = Arc::new(AtomicUsize::new(0));
-            while let Some(i) = e.accept().await {
-                if inside_now.load(Relaxed) >= VIEWERS {
-                    i.refuse();
-                    continue;
-                }
-                inside_now.fetch_add(1, Relaxed);
-                let (e, inside, count) = (e.clone(), inside.clone(), inside_now.clone());
-                tokio::spawn(async move {
-                    let from = i.remote_addr();
-                    if let Err(why) = let_in(&e, i, &inside).await {
-                        inside.log(&format!("p2p: {from:?}: {why:#}"));
-                    }
-                    count.fetch_sub(1, Relaxed);
-                });
-            }
-        });
+        let pages = web::open(&key, ep.clone(), at, ways, inside.clone())
+            .inspect_err(|e| inside.log(&format!("web: no pages from elsewhere: {e:#}")))
+            .ok();
+        #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+        drop(at);
+        let guests = Guests { inside, now: Arc::default() };
+        tokio::spawn(guests.clone().come(ep.clone()));
+        let beside = own.map(|own| tokio::spawn(beside(own, secret, ways, guests, ep.clone(), tell)).abort_handle());
         Ok(Door {
             ep,
-            meet,
+            server: None,
+            beside,
             #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
             _pages: pages,
         })
@@ -405,18 +432,72 @@ impl Door {
 
     /// What a viewer needs to get here: whose door it is, and the server it is met at (none so far: "").
     pub fn address(&self) -> (String, String) {
-        let server = match &self.meet {
-            Meet::At(url) => Some(url.to_string()),
-            _ => self.ep.addr().relay_urls().next().map(|u| u.to_string()),
-        };
-        (self.ep.id().to_string(), server.unwrap_or_default())
+        let server = self.server.clone().or_else(|| self.ep.addr().relay_urls().next().cloned());
+        (self.ep.id().to_string(), server.map(|u| u.to_string()).unwrap_or_default())
     }
 }
 
 impl Drop for Door {
     fn drop(&mut self) {
+        if let Some(b) = &self.beside {
+            b.abort();
+        }
         let ep = self.ep.clone();
         runtime().spawn(async move { ep.close().await });
+    }
+}
+
+/// Closed when it is dropped.
+struct Closing(Endpoint);
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        let ep = self.0.clone();
+        runtime().spawn(async move { ep.close().await });
+    }
+}
+
+/// The door at the servers behind `own`, wherever they are at the time; `tell` says where. An endpoint
+/// of its own: one stays at a single server, and this computer is to be found at iroh's all the time,
+/// too. Sessions aren't touched when the servers change.
+async fn beside(own: RelayUrl, key: SecretKey, ways: Straight, guests: Guests, usual: Endpoint, tell: watch::Sender<Vec<RelayUrl>>) {
+    let mut door: Option<Closing> = None;
+    loop {
+        let told = match usual.dns_resolver() {
+            Ok(names) => servers::behind(names, &own).await,
+            Err(_) => None,
+        };
+        let again = if told.is_some() { LOOK_AGAIN } else { NOT_TOLD };
+        let before = tell.borrow().clone();
+        // (Nobody can tell: where they were, if that is known.)
+        let now = told.or_else(|| before.is_empty().then(|| vec![own.clone()])).unwrap_or_else(|| before.clone());
+        if now != before {
+            match &door {
+                Some(Closing(ep)) => {
+                    for new in now.iter().filter(|s| !before.contains(s)) {
+                        ep.insert_relay(new.clone(), Arc::new(new.clone().into())).await;
+                    }
+                    for old in before.iter().filter(|s| !now.contains(s)) {
+                        ep.remove_relay(old).await;
+                    }
+                }
+                None => match endpoint(key.clone(), &Meet::At(now.clone()), ways, true).await {
+                    Ok(ep) => {
+                        tokio::spawn(guests.clone().come(ep.clone()));
+                        door = Some(Closing(ep));
+                    }
+                    Err(e) => {
+                        guests.inside.log(&format!("p2p: no door at {}: {e:#}", servers::shown(&own)));
+                        tokio::time::sleep(NOT_TOLD).await;
+                        continue;
+                    }
+                },
+            }
+            let all = now.iter().map(servers::shown).collect::<Vec<_>>().join(", ");
+            guests.inside.log(&format!("p2p: also met at {all}"));
+            tell.send_replace(now);
+        }
+        tokio::time::sleep(again).await;
     }
 }
 
@@ -501,23 +582,24 @@ pub struct Way {
 }
 
 impl Way {
-    /// To the computer whose door is `id`, met at `server` (`Door::address`; "": looked up).
+    /// To the computer whose door is `id`, met at `server` (`Door::address`) or at iroh's.
     pub fn find(id: &str, server: &str) -> Result<Way> {
         let mut to = EndpointAddr::new(id.parse::<EndpointId>().map_err(|e| anyhow!("{e:#}"))?);
-        if let Ok(url) = server.parse::<RelayUrl>() {
+        let (irohs, own) = places(server)?;
+        if let Some(url) = irohs {
             to = to.with_relay_url(url);
         }
-        Way::to(to, viewer(Meet::new(server)?))
+        Way::to(to, viewer(Meet::Public), own)
     }
 
-    fn to(to: EndpointAddr, from: impl Future<Output = Result<Own>>) -> Result<Way> {
+    fn to(to: EndpointAddr, from: impl Future<Output = Result<Own>>, own: Option<RelayUrl>) -> Result<Way> {
         let t0 = Instant::now();
         let (end, ended) = oneshot::channel::<()>();
         runtime().block_on(async {
-            let own = from.await?;
-            let net = how_it_is(&own.ep);
-            let c = tokio::time::timeout(MEET, meet(&own.ep, &to)).await;
-            let c = c.context(NoWay::NotThere)?.context(NoWay::NotThere)?;
+            let usual = from.await?;
+            let net = how_it_is(&usual.ep);
+            let met = tokio::time::timeout(MEET, meet_somewhere(usual, to, own)).await;
+            let (own, to, c) = met.context(NoWay::NotThere)?.context(NoWay::NotThere)?;
             let (there, keep) = match look(&own.ep, &c, true, net).await {
                 Ok(found) => found,
                 Err(how) => {
@@ -549,6 +631,34 @@ impl Way {
     /// Whether it still leads there.
     pub fn open(&self) -> bool {
         self.c.close_reason().is_none()
+    }
+}
+
+/// Met at one's own server or at iroh's, wherever it is quicker: from where, to where, and the connection.
+async fn meet_somewhere(usual: Own, to: EndpointAddr, own: Option<RelayUrl>) -> Result<(Own, EndpointAddr, Connection)> {
+    let (id, names): (_, DnsResolver) = (to.id, usual.ep.dns_resolver()?.clone());
+    let at_own = async {
+        let own = own.context("no other server")?;
+        let all = servers::behind(&names, &own).await.unwrap_or_else(|| vec![own]);
+        let to = all.iter().cloned().fold(EndpointAddr::new(id), EndpointAddr::with_relay_url);
+        let own = viewer(Meet::At(all)).await?;
+        let c = meet(&own.ep, &to).await?;
+        anyhow::Ok((own, to, c))
+    };
+    let at_irohs = async {
+        let c = meet(&usual.ep, &to).await?;
+        anyhow::Ok((usual, to, c))
+    };
+    tokio::pin!(at_own, at_irohs);
+    match tokio::time::timeout(HEAD_START, &mut at_own).await {
+        Ok(Ok(met)) => return Ok(met),
+        Ok(Err(_)) => return at_irohs.await,
+        Err(_) => {}
+    }
+    tokio::select! {
+        Ok(met) = &mut at_own => Ok(met),
+        Ok(met) = &mut at_irohs => Ok(met),
+        else => bail!("at no server"),
     }
 }
 
@@ -725,43 +835,105 @@ mod tests {
                 println!("host: {line}");
             }
         }
-        let door = Door::with(SecretKey::generate().to_bytes(), Arc::new(Nobody), Meet::Public, Straight::None).unwrap();
+        let door = Door::with(SecretKey::generate().to_bytes(), Arc::new(Nobody), Meet::Public, None, Straight::None).unwrap();
         std::thread::sleep(Duration::from_secs(4));
         assert!(door.address().1.starts_with("https://"));
         let t0 = Instant::now();
-        let way = Way::to(door.ep.addr(), Own::new(&Meet::Public, Straight::None));
+        let way = Way::to(door.ep.addr(), Own::new(&Meet::Public, Straight::None), None);
         let why = way.err().unwrap();
         println!("viewer: {why:#} after {:.1?}", t0.elapsed());
         assert_eq!(why.downcast_ref(), Some(&NoWay::NotStraight));
         std::thread::sleep(Duration::from_secs(2));
     }
 
-    /// (One of iroh's, as if it were someone's own: nothing but that server is used.)
     #[test]
-    #[ignore = "needs the internet"]
-    fn a_server_of_ones_own() {
-        // (UDP to this one doesn't get through from China: the addresses are STUN's.)
-        const SERVER: &str = "https://aps1-1.relay.n0.iroh.link";
-        assert_eq!(Meet::new(SERVER).unwrap(), Meet::Public);
-        assert_eq!(Meet::new("https://relay.example.com").unwrap(), Meet::At("https://relay.example.com".parse().unwrap()));
-        let t0 = Instant::now();
-        assert_eq!(try_server(SERVER), Ok(()));
-        println!("tried in {:.1?}", t0.elapsed());
-        println!("not there: {}", try_server("https://relay.invalid").unwrap_err());
+    fn where_to_meet() {
+        let ours = || (!servers::OURS.is_empty()).then(|| servers::OURS.parse::<RelayUrl>().unwrap());
+        let irohs = "https://aps1-1.relay.n0.iroh.link";
+        assert_eq!(places("").unwrap(), (None, ours()));
+        assert_eq!(places(irohs).unwrap(), (Some(irohs.parse().unwrap()), ours()));
+        assert_eq!(places("https://relay.example.com").unwrap(), (None, Some("https://relay.example.com".parse().unwrap())));
+    }
 
+    /// A server of one's own, on this computer. (A program apart: as a dependency iroh-relay's server
+    /// would change how iroh itself is built here.)
+    struct Relay(std::process::Child, RelayUrl);
+
+    impl Relay {
+        fn new(name: &str) -> Relay {
+            let program = std::env::var_os("UULAN_IROH_RELAY").expect("UULAN_IROH_RELAY: the path of iroh-relay");
+            let port = std::net::TcpListener::bind(local()).unwrap().local_addr().unwrap().port();
+            let config = std::env::temp_dir().join(format!("uulan-test-relay-{}-{name}.toml", std::process::id()));
+            std::fs::write(&config, format!("http_bind_addr = \"127.0.0.1:{port}\"\nenable_metrics = false\n")).unwrap();
+            let child = std::process::Command::new(program).arg("--config-path").arg(&config).spawn().unwrap();
+            while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = std::fs::remove_file(config);
+            Relay(child, format!("http://127.0.0.1:{port}").parse().unwrap())
+        }
+    }
+
+    impl Drop for Relay {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Behind the name there is one server, then another: who only knows the name finds the computer.
+    #[test]
+    #[ignore = "needs iroh-relay"]
+    fn the_servers_behind_a_name_change() {
+        let name: RelayUrl = "https://servers.test".parse().unwrap();
+        let (first, second) = (Relay::new("first"), Relay::new("second"));
+        let tell = |s: &Relay| servers::TOLD.lock().unwrap().insert("servers.test".into(), vec![s.1.clone()]);
+        tell(&first);
         let host = Arc::new(Echo::new());
-        let at = Meet::At(SERVER.parse().unwrap());
-        let door = Door::with(SecretKey::generate().to_bytes(), host, at.clone(), Straight::wanted()).unwrap();
-        let (id, server) = door.address();
-        assert_eq!(server.parse::<RelayUrl>().unwrap(), SERVER.parse().unwrap());
-        // (There at once for whoever has it, and found a moment later.)
+        let door = Door::with([5; 32], host.clone(), Meet::Nowhere, Some(name.clone()), Straight::Any).unwrap();
+        let find = || Way::to(EndpointAddr::new(door.ep.id()), viewer(Meet::Nowhere), Some(name.clone()));
+        let way = find().unwrap();
+        println!("at the first after {:.1?}", way.took);
+
+        tell(&second);
+        std::thread::sleep(Duration::from_secs(2));
+        drop(first);
+        let again = find().unwrap();
+        println!("at the second after {:.1?}", again.took);
+        // Who came before stays.
+        std::thread::sleep(LOST + Duration::from_secs(1));
+        assert!(way.open() && again.open());
+        let mut c = std::net::TcpStream::connect(way.tcp).unwrap();
+        c.write_all(b"hello").unwrap();
+        let mut b = [0u8; 5];
+        host.tcp.accept().unwrap().0.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"hello");
+    }
+
+    /// One's own server is gone: the two meet at iroh's.
+    #[test]
+    #[ignore = "needs iroh-relay and the internet"]
+    fn without_ones_own_server() {
+        let server = Relay::new("gone");
+        servers::TOLD.lock().unwrap().insert("gone.test".into(), vec![server.1.clone()]);
+        let name: RelayUrl = "https://gone.test".parse().unwrap();
+        let door = Door::with(SecretKey::generate().to_bytes(), Arc::new(Echo::new()), Meet::Public, Some(name.clone()), Straight::wanted()).unwrap();
         runtime().block_on(door.ep.online());
-        let to = EndpointAddr::new(id.parse().unwrap()).with_relay_url(server.parse().unwrap());
-        let way = Way::to(to, viewer(at)).unwrap();
-        println!("a straight way after {:.1?}", way.took);
+        std::thread::sleep(Duration::from_secs(2));
+        // (As a program that knows nothing yet.)
+        let find = || {
+            runtime().block_on(async { OWN.lock().await.clear() });
+            Way::to(EndpointAddr::new(door.ep.id()), viewer(Meet::Public), Some(name.clone())).unwrap().took
+        };
+        let with = find();
+        drop(server);
+        let without = [find(), find()];
+        println!("with it: {with:.1?}, without: {without:.1?}");
+        assert!(with < HEAD_START && without.iter().all(|t| *t > HEAD_START));
         let nobody = Way::find(&id_of([9; 32]), "").err().unwrap();
         println!("nobody: {nobody:#}");
         assert_eq!(nobody.downcast_ref(), Some(&NoWay::NotThere));
+        println!("no server: {:?}", try_server("https://relay.invalid"));
     }
 
     /// A host that answers with what it gets, and from where it was told that comes.
@@ -797,10 +969,10 @@ mod tests {
     #[test]
     fn a_session_goes_through() {
         let host = Arc::new(Echo::new());
-        let door = Door::with([7; 32], host.clone(), Meet::Nowhere, Straight::Any).unwrap();
+        let door = Door::with([7; 32], host.clone(), Meet::Nowhere, None, Straight::Any).unwrap();
         let to = door.ep.addr();
         assert_eq!(door.address().0, id_of([7; 32]));
-        let way = Way::to(to, Own::new(&Meet::Nowhere, Straight::Any)).unwrap();
+        let way = Way::to(to, Own::new(&Meet::Nowhere, Straight::Any), None).unwrap();
         let mut b = [0u8; 2048];
 
         // The control connection, and one for files: the host knows whose they are.

@@ -74,7 +74,7 @@ usage: uulan                      open the main window
                       share this computer's screen without the main window
                       (--web: also to browsers, at https://ADDRESS:PORT+3/;
                       --p2p: also from other networks, by the code it prints;
-                      --p2p-server: met at your own iroh-relay)
+                      --p2p-server: met at your own iroh-relay, too)
        uulan --install-service | --uninstall-service [--quiet]
                       (Windows, as administrator) the system service that lets the viewer
                       see and use the lock screen, the sign-in screen and UAC prompts

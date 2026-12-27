@@ -161,7 +161,7 @@ impl MainView {
         let password = cx.new(|cx| InputState::new(window, cx).placeholder("被控端显示的密码").masked(true));
         let custom_mbps = cx.new(|cx| InputState::new(window, cx).default_value(custom));
         let host_pw = cx.new(|cx| InputState::new(window, cx).placeholder("4 到 32 个字符"));
-        let p2p_server = cx.new(|cx| InputState::new(window, cx).placeholder("relay.example.com"));
+        let p2p_server = cx.new(|cx| InputState::new(window, cx).placeholder("relay.example.com 或 1.2.3.4:8443"));
         let screen_pw = cx.new(|cx| InputState::new(window, cx).placeholder("主电脑上显示的密码").masked(true));
         let resolution = cx.new(|cx| SelectState::new(res_choices(), Some(IndexPath::new(res_ix)), window, cx));
         let codec_items: Choices = CodecPref::ALL.iter().map(|c| codec_label(*c, hevc).into()).collect();
@@ -350,7 +350,8 @@ impl MainView {
             Ok(server) => {
                 self.editing_p2p_server = false;
                 self.p2p_server_error = None;
-                if server != self.state.read(cx).cfg.host.p2p_server {
+                // (The same again: to see whether it works by now.)
+                if !server.is_empty() || server != self.state.read(cx).cfg.host.p2p_server {
                     self.state.update(cx, |s, cx| s.set_p2p_server(server, cx));
                 }
             }
@@ -1504,7 +1505,7 @@ impl MainView {
     fn p2p_block(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let s = self.state.read(cx);
-        let (wanted, error, works) = (s.cfg.host.p2p, s.host_p2p_error.clone(), s.p2p_server_works);
+        let (wanted, error, works) = (s.cfg.host.p2p, s.host_p2p_error.clone(), s.p2p_server_works.clone());
         let server = s.cfg.host.p2p_server.trim_start_matches("https://").to_string();
         let code = s.cfg.host.found_by();
         let g = group(&theme).child(setting_row(
@@ -1544,7 +1545,7 @@ impl MainView {
                     None => div()
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child("自己架设的 iroh-relay，留空用公共服务器。改了以后，其他设备要用新的设备码连。"),
+                        .child("域名或 IP。连不上时自动用公共服务器"),
                 })
         } else {
             v_flex()
@@ -1562,12 +1563,17 @@ impl MainView {
                         ),
                 )
                 .children(works.map(|w| {
-                    let (color, text) = match w {
-                        None => (theme.muted_foreground, "正在检查…"),
-                        Some(Ok(())) => (theme.success, "✓ 可以用"),
-                        Some(Err(why)) => (theme.danger, why),
+                    let lines = match w {
+                        None => vec![(theme.muted_foreground, "正在检查…".to_string())],
+                        Some(all) => all
+                            .into_iter()
+                            .map(|(at, works)| match works {
+                                Ok(()) => (theme.success, format!("✓ {at} 可以用")),
+                                Err(why) => (theme.danger, format!("{at}：{why}")),
+                            })
+                            .collect(),
                     };
-                    div().text_sm().text_color(color).child(text)
+                    v_flex().children(lines.into_iter().map(|(color, text)| div().text_sm().text_color(color).child(text)))
                 }))
         };
         let g = g.when_some(code, |g, code| {

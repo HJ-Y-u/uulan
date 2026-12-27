@@ -218,7 +218,7 @@ impl HostBackend for MacHost {
         host::set_p2p(code).map_err(|e| format!("{e:#}"))
     }
 
-    fn try_p2p_server(&self, server: &str) -> Result<(), &'static str> {
+    fn try_p2p_server(&self, server: &str) -> uulan_ui::ServersTried {
         uulan_core::known::try_server(server)
     }
 

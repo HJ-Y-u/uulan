@@ -406,7 +406,8 @@ pub struct HostConfig {
     pub web: bool,
     /// "允许从外网直连": others reach this one from other networks (crates/p2p).
     pub p2p: bool,
-    /// Where those devices find it: https://…, a server of the person's own (`check_server`); "": iroh's.
+    /// Where those devices find it besides iroh's servers: https://…, one of the person's own or a
+    /// name whose TXT records tell where that is (`check_server`); or "".
     pub p2p_server: String,
     /// By what they find it, without the server (`Code`). "": none made yet.
     pub p2p_code: String,
@@ -673,7 +674,7 @@ pub fn check_password(typed: &str) -> Result<&str, &'static str> {
 }
 
 /// The address of the person's own server for 外网直连 as they typed it, https:// or not. Ok: what to
-/// keep ("": none, iroh's are used); Err: what to tell them.
+/// keep ("": none, only iroh's are used); Err: what to tell them.
 pub fn check_server(typed: &str) -> Result<String, &'static str> {
     let t = typed.trim().trim_end_matches('/').to_ascii_lowercase();
     if t.is_empty() {
@@ -687,7 +688,7 @@ pub fn check_server(typed: &str) -> Result<String, &'static str> {
     let (name, port) = at.split_once(':').map_or((at, "443"), |(n, p)| (n, p));
     let label = |l: &str| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
     if !name.contains('.') || !name.split('.').all(label) || !port.parse::<u16>().is_ok_and(|p| p > 0) {
-        return Err("地址不对，应该像 relay.example.com 这样");
+        return Err("地址不对，应该像 relay.example.com 或 1.2.3.4:8443 这样");
     }
     Ok(format!("https://{at}"))
 }

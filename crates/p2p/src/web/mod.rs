@@ -1,6 +1,6 @@
 //! 外网直连 for a web page. A browser has no sockets, only WebRTC: so this end speaks as much of that as
 //! data channels need (`hub`, `peer`), and otherwise it is as between two uulans: the two meet at
-//! iroh's servers, tell each other how their networks are and find a straight way (`plan`); nothing of
+//! the same servers, tell each other how their networks are and find a straight way (`plan`); nothing of
 //! the session goes over a server, and it has its own encryption, by the password.
 //!
 //! The page meets this computer under a name of its own there, made from the same key as the door's.
@@ -11,7 +11,7 @@ mod hub;
 mod peer;
 mod plan;
 
-use crate::{card, stun, Inside, Meet, Straight};
+use crate::{card, servers, stun, Inside, Straight};
 use anyhow::{anyhow, Context as _, Result};
 use bytes::Bytes;
 use hub::{Hub, Sock};
@@ -29,7 +29,7 @@ use std::num::NonZeroU16;
 use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
 use tokio::time::{interval, sleep, timeout};
 
@@ -132,11 +132,11 @@ impl Drop for Pages {
     }
 }
 
-/// (On the runtime.) `key`, `ep`: the door's.
-pub fn open(key: &[u8; 32], ep: Endpoint, meet: Meet, ways: Straight, inside: Arc<dyn Inside>) -> Result<Pages> {
-    let host = Arc::new(Host { hub: Hub::new(inside)?, ep, meet, ways, words: Words::new(key), talks: Mutex::default(), always: Mutex::default(), any: Mutex::default() });
+/// (On the runtime.) `key`, `ep`: the door's. `own`: the servers besides iroh's.
+pub fn open(key: &[u8; 32], ep: Endpoint, own: watch::Receiver<Vec<RelayUrl>>, ways: Straight, inside: Arc<dyn Inside>) -> Result<Pages> {
+    let host = Arc::new(Host { hub: Hub::new(inside)?, ep, ways, words: Words::new(key), talks: Mutex::default(), always: Mutex::default(), any: Mutex::default() });
     let name = SecretKey::from_bytes(&derived(key, b"door"));
-    Ok(Pages(tokio::spawn(async move { host.meets(name).await }).abort_handle()))
+    Ok(Pages(tokio::spawn(host.everywhere(name, own)).abort_handle()))
 }
 
 struct Talk {
@@ -148,7 +148,6 @@ struct Talk {
 struct Host {
     hub: Arc<Hub>,
     ep: Endpoint,
-    meet: Meet,
     ways: Straight,
     words: Words,
     talks: Mutex<HashMap<EndpointId, Talk>>,
@@ -166,29 +165,42 @@ struct Always {
 }
 
 impl Host {
-    /// Where pages find this computer: iroh's own server for it.
-    fn server(&self) -> Option<RelayUrl> {
-        match &self.meet {
-            Meet::At(url) => Some(url.clone()),
-            #[cfg(test)]
-            Meet::Nowhere => None,
-            Meet::Public => self.ep.addr().relay_urls().next().cloned(),
+    /// Where pages find this computer: at all of them at once.
+    async fn everywhere(self: Arc<Self>, name: SecretKey, mut own: watch::Receiver<Vec<RelayUrl>>) {
+        let _irohs = Pages(tokio::spawn(self.clone().meets(name.clone(), None)).abort_handle());
+        let mut at: Vec<(RelayUrl, Pages)> = Vec::new();
+        loop {
+            let now = own.borrow_and_update().clone();
+            at.retain(|(s, _)| now.contains(s));
+            for s in now {
+                if !at.iter().any(|(there, _)| *there == s) {
+                    at.push((s.clone(), Pages(tokio::spawn(self.clone().meets(name.clone(), Some(s))).abort_handle())));
+                }
+            }
+            if own.changed().await.is_err() {
+                return std::future::pending().await;
+            }
         }
     }
 
-    async fn meets(self: Arc<Self>, name: SecretKey) {
+    /// `own`; None: iroh's for this computer.
+    fn server(&self, own: &Option<RelayUrl>) -> Option<RelayUrl> {
+        own.clone().or_else(|| self.ep.addr().relay_urls().next().cloned())
+    }
+
+    async fn meets(self: Arc<Self>, name: SecretKey, own: Option<RelayUrl>) {
         let (mut wait, mut ping) = (Duration::ZERO, PING);
         loop {
-            let Some(url) = self.server() else {
+            let Some(url) = self.server(&own) else {
                 sleep(Duration::from_millis(500)).await;
                 continue;
             };
             let mut met = None;
-            let Err(e) = self.meet_at(url, &name, ping, &mut met).await;
+            let Err(e) = self.meet_at(&url, &own, &name, ping, &mut met).await;
             wait = match met.map(|t: Instant| t.elapsed()) {
                 Some(lasted) => {
                     if lasted < PING * 2 && ping == PING {
-                        self.hub.inside.log(&format!("web: the server's line was cut after {} s: {e:#}", lasted.as_secs()));
+                        self.hub.inside.log(&format!("web: the line to {} was cut after {} s: {e:#}", servers::shown(&url), lasted.as_secs()));
                         ping = PING_OFTEN;
                     }
                     // (Nobody finds this computer until it is back.)
@@ -201,7 +213,7 @@ impl Host {
     }
 
     /// Until the server is gone or isn't this computer's any more. `met`: since when it is there.
-    async fn meet_at(self: &Arc<Self>, url: RelayUrl, name: &SecretKey, every: Duration, met: &mut Option<Instant>) -> Result<Infallible> {
+    async fn meet_at(self: &Arc<Self>, url: &RelayUrl, own: &Option<RelayUrl>, name: &SecretKey, every: Duration, met: &mut Option<Instant>) -> Result<Infallible> {
         let tls = CaTlsConfig::default().client_config(default_provider())?;
         let to = ClientBuilder::new(url.clone(), name.clone(), self.ep.dns_resolver()?.clone()).tls_client_config(tls);
         let mut c = timeout(Duration::from_secs(20), to.connect()).await?.map_err(|e| anyhow!("{e:#}"))?;
@@ -226,7 +238,7 @@ impl Host {
                 }
                 _ = ping.tick() => {
                     anyhow::ensure!(heard.elapsed() < every * 2 + Duration::from_secs(10), "no answer");
-                    anyhow::ensure!(self.server().is_none_or(|now| now == url), "another server now");
+                    anyhow::ensure!(self.server(own).is_none_or(|now| now == *url), "another server now");
                     c.send(ClientToRelayMsg::Ping([0; 8])).await.map_err(|e| anyhow!("{e:#}"))?;
                 }
             }

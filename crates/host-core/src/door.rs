@@ -55,7 +55,8 @@ impl Server {
             let inside = Inside { server: Arc::downgrade(self), udp: Arc::downgrade(&self.udp), port: self.port() };
             let door = uulan_p2p::Door::open(code.key(), &code.server, Arc::new(inside)).context("没能打开外网直连")?;
             *g = Some((door, code.clone()));
-            log(format!("p2p: on, met at {}", if code.server.is_empty() { "iroh's servers" } else { &code.server }));
+            let own = if code.server.is_empty() { String::new() } else { format!(" and {}", code.server) };
+            log(format!("p2p: on, met at iroh's servers{own}"));
         }
         Ok(())
     }

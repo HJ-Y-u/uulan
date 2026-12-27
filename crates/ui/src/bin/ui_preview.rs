@@ -248,8 +248,9 @@ fn main() {
                 _ => {
                     v.save_p2p_server(cx);
                     state.update(cx, |s, _| {
-                        s.cfg.host.p2p_server = "https://relay.example.com".into();
-                        s.p2p_server_works = Some(Some(Err("查不到本机的公网地址，没法直连。请在服务器的防火墙里放行 UDP 7842，或者换个网络")));
+                        s.cfg.host.p2p_server = "https://uulan.example.com".into();
+                        let tried = [("192.0.2.1:8443", Ok(())), ("relay.example.com", Err("连不上，请检查地址、端口和证书"))];
+                        s.p2p_server_works = Some(Some(tried.map(|(at, works)| (at.to_string(), works)).into()));
                     });
                 }
             })

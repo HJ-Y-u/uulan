@@ -95,6 +95,9 @@ pub struct PermissionWarning {
     pub detail: &'static str,
 }
 
+/// Servers for 外网直连, and whether each works; Err: what is wrong with it.
+pub type ServersTried = Vec<(String, Result<(), &'static str>)>;
+
 /// The platform's host ("允许被控").
 pub trait HostBackend: Send + Sync {
     /// Starts listening. `on_status` receives the current viewer or None, from any thread.
@@ -120,9 +123,9 @@ pub trait HostBackend: Send + Sync {
     fn set_p2p(&self, _code: Option<&uulan_core::code::Code>) -> Result<(), String> {
         Ok(())
     }
-    /// Whether devices can find this computer at that server of the person's own (takes seconds).
-    fn try_p2p_server(&self, _server: &str) -> Result<(), &'static str> {
-        Ok(())
+    /// The servers behind that address, and whether devices can find this computer there (takes seconds).
+    fn try_p2p_server(&self, _server: &str) -> ServersTried {
+        Vec::new()
     }
     /// Moves the second screen this computer has now to that side of its main display.
     fn move_second_screen(&self, side: Side);

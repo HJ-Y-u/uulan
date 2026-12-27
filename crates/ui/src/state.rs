@@ -2,7 +2,7 @@
 //! the running viewer session and this computer's host.
 
 use crate::update::InstallStage;
-use crate::{HostBackend, Launch, Permission, PermissionWarning, Platform};
+use crate::{HostBackend, Launch, Permission, PermissionWarning, Platform, ServersTried};
 use futures::{channel::mpsc, StreamExt};
 use gpui_kit::*;
 use uulan_core::code::Code;
@@ -47,7 +47,7 @@ pub enum Msg {
     /// A check for a newer version finished (update.rs).
     UpdateChecked(Result<Option<Update>, String>),
     /// The person's own server for 外网直连 was tried.
-    P2pServerTried(String, Result<(), &'static str>),
+    P2pServerTried(String, ServersTried),
     /// In-app installer progress or result (update.rs).
     UpdateInstall(InstallStage),
 }
@@ -244,7 +244,7 @@ pub struct AppState {
     pub host_web_error: Option<String>,
     pub host_p2p_error: Option<String>,
     /// Whether the server just saved for it works; Some(None): being tried.
-    pub p2p_server_works: Option<Option<Result<(), &'static str>>>,
+    pub p2p_server_works: Option<Option<ServersTried>>,
     /// Bumped when a session connects or ends, so windows can minimize / come back.
     pub session_epoch: u64,
     pub log_export: LogExport,
