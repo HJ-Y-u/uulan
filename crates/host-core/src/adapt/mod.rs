@@ -7,6 +7,7 @@
 pub mod controller;
 pub mod far;
 pub mod pace;
+pub mod plan;
 
 use far::{Distance, FarLink, Report, Train};
 pub use controller::{AdaptiveController, OneSecMetrics, RateChange};
@@ -34,6 +35,8 @@ pub struct HostInterval {
     /// Bytes of video, and of repair packets for it.
     pub sent_bytes: u64,
     pub repair_bytes: u64,
+    /// The viewer takes repair packets: how many each frame gets on top of what the loss calls for.
+    pub repairs: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -65,14 +68,18 @@ impl CongestLadder {
         // Only once the bitrate has nothing left to give. Above that the cuts do the work, and what
         // calls for them may be no slow link at all: after a burst of loss the pacing goes down to
         // 100 Mbit/s, where 4K pictures wait for each other on a clean link.
-        let cut = kbps <= ctrl.starved_kbps() && kbps as u64 <= ctrl.initial_kbps() as u64 * 6 / 10;
+        let cut = kbps as u64 <= ctrl.initial_kbps() as u64 * 6 / 10;
+        // Far away the bitrate alone says it, for the size it has and for the next one up (with some
+        // to spare: it shouldn't go to and fro).
+        let short = ctrl.far_short(kbps, CONGEST_SCALES[self.level]).unwrap_or(ctrl.last_net_bad() && kbps <= ctrl.starved_kbps());
+        let bigger = ctrl.far_short(kbps * 4 / 5, CONGEST_SCALES[self.level.saturating_sub(1)]).unwrap_or(ctrl.last_net_bad());
         if active {
-            self.net_bad.push_back(ctrl.last_net_bad() && cut);
+            self.net_bad.push_back(short && cut);
             if self.net_bad.len() > 8 {
                 self.net_bad.pop_front();
             }
         }
-        if ctrl.last_net_bad() {
+        if bigger {
             self.clean_secs = self.clean_secs.saturating_sub(10);
         } else if active || m.client_fresh {
             self.clean_secs += 1;
@@ -97,9 +104,20 @@ impl CongestLadder {
     }
 }
 
-/// What is left for the video.
-fn video_kbps(far: &FarLink, repair_share: f64) -> u32 {
-    (far.kbps() as f64 / (1.0 + repair_share)) as u32
+/// Repair packets for each packet of the picture, at this bitrate and frame rate, on a link with this
+/// round trip that loses `loss`; `extra`: for each frame, on top of that. Not what was sent lately: a still screen's pictures are one packet each and get one
+/// repair packet each, which says nothing about those that fill the link.
+fn repair_share(kbps: u32, fps: u32, loss: f64, rtt_us: u64, extra: f64) -> f64 {
+    let packets = kbps as f64 * 125.0 / fps.max(1) as f64 / uulan_core::proto::MAX_PAYLOAD as f64;
+    // (Pictures differ, and there are only whole packets.)
+    let share = |of: f64| {
+        let n = (packets * of).ceil().max(1.0) as usize;
+        let blocks = uulan_core::fec::blocks(n);
+        let k = n.div_ceil(blocks);
+        let rows = (uulan_core::fec::rows_for(k, loss, false, rtt_us) as f64 + extra).min(uulan_core::fec::most_rows(k) as f64);
+        rows * blocks as f64 / (packets * of).max(1.0)
+    };
+    [0.6, 0.8, 1.0, 1.2, 1.4].map(share).iter().sum::<f64>() / 5.0
 }
 
 pub struct Adaptation {
@@ -113,8 +131,9 @@ pub struct Adaptation {
     far: Option<FarLink>,
     /// The pacing for it.
     far_mbps: u32,
-    /// Bytes of repair packets for each of video.
+    /// Repair packets for each of video, and whether the viewer takes any.
     repair_share: f64,
+    repairs: Option<f64>,
     /// What was sent in this tick and the last one (kbit/s).
     sent_kbps: [f64; 2],
     accum: OneSecMetrics,
@@ -135,6 +154,7 @@ impl Adaptation {
             far: None,
             far_mbps: 0,
             repair_share: 0.15,
+            repairs: Some(0.0),
             sent_kbps: [0.0; 2],
             accum: OneSecMetrics::default(),
             enc_sum_us: 0,
@@ -153,7 +173,7 @@ impl Adaptation {
         self.near_kbps = self.ctrl.net_cap_kbps();
         let most = (self.ctrl.ceiling_kbps() as f64 * 1.2) as u32;
         let far = FarLink::new(most, rtt_us, now_us);
-        self.ctrl.go_far(video_kbps(&far, self.repair_share));
+        self.ctrl.go_far((far.kbps() as f64 / (1.0 + self.repair_share)) as u32);
         self.far_mbps = far.pace_mbps(false);
         self.far = Some(far);
     }
@@ -161,6 +181,23 @@ impl Adaptation {
     /// The round trip and the loss (0..1) to a viewer far away.
     pub fn far(&self) -> Option<(u64, f64)> {
         self.far.as_ref().map(|f| (f.rtt_us(), f.loss()))
+    }
+
+    /// Repair packets beyond what the loss calls for (`FarLink::pad`), and whether the link is full.
+    pub fn pad(&self) -> (f64, bool) {
+        self.far.as_ref().map_or((0.0, false), |f| (f.pad(), f.full()))
+    }
+
+    /// The bitrate the link has for the video, and with it the frame rate.
+    fn far_rates(&mut self, now_us: u64) -> Option<RateChange> {
+        let far = self.far.as_ref()?;
+        if let Some(extra) = self.repairs {
+            let kbps = (far.kbps() as f64 / (1.0 + self.repair_share)) as u32;
+            let share = repair_share(kbps, self.ctrl.fps(), far.loss(), far.rtt_us(), extra);
+            self.repair_share += (share - self.repair_share) * 0.2;
+        }
+        let kbps = (far.kbps() as f64 / (1.0 + self.repair_share)) as u32;
+        self.ctrl.far_kbps(kbps, far.held_down(), now_us)
     }
 
     pub fn pace_mbps(&self) -> u32 {
@@ -171,8 +208,9 @@ impl Adaptation {
     fn far_reports(&mut self, h: &HostInterval, deltas: &[TelemetryDelta], now_us: u64) -> Vec<Action> {
         let mut out = Vec::new();
         self.sent_kbps = [self.sent_kbps[1], (h.sent_bytes + h.repair_bytes) as f64 * 8.0 / 500.0];
-        if h.sent_bytes > 10_000 {
-            self.repair_share += (h.repair_bytes as f64 / h.sent_bytes as f64 - self.repair_share) * 0.2;
+        self.repairs = h.repairs;
+        if h.repairs.is_none() {
+            self.repair_share = 0.0;
         }
         let was = self.pace_mbps();
         for d in deltas {
@@ -185,6 +223,7 @@ impl Adaptation {
                 None => {}
             }
             if let Some(far) = &mut self.far {
+                far.takes_repair(h.repairs.is_some());
                 far.on_report(
                     &Report {
                         rtt_min_us: d.raw.rtt_min_us as u64,
@@ -196,10 +235,10 @@ impl Adaptation {
                     },
                     now_us,
                 );
-                let kbps = video_kbps(far, self.repair_share);
-                out.extend(self.ctrl.far_kbps(kbps, far.held_down(), now_us).map(Action::Rate));
+                out.extend(self.far_rates(now_us).map(Action::Rate));
             }
         }
+        out.extend(self.ctrl.far_fps().map(Action::Rate));
         self.far_pace(h.regions);
         let new = self.pace_mbps();
         if new != was {
@@ -229,8 +268,7 @@ impl Adaptation {
         let was = self.pace_mbps();
         if let Some(far) = &mut self.far {
             far.on_train(t, now_us);
-            let kbps = video_kbps(far, self.repair_share);
-            out.extend(self.ctrl.far_kbps(kbps, far.held_down(), now_us).map(Action::Rate));
+            out.extend(self.far_rates(now_us).map(Action::Rate));
         }
         self.far_pace(regions);
         let new = self.pace_mbps();
@@ -377,6 +415,24 @@ mod tests {
         let (level, kbps) = congest.expect("resolution step");
         assert_eq!(level, 1);
         assert!(kbps <= a.ctrl.starved_kbps(), "{kbps}");
+    }
+
+    #[test]
+    fn far_away_the_picture_is_only_as_small_as_it_has_to_be() {
+        let mut c = AdaptiveController::new(1920, 1080, 60, 60, 40_000, 0);
+        c.go_far(1_400);
+        c.far_kbps(1_400, true, 0);
+        let mut l = CongestLadder::default();
+        let m = OneSecMetrics { cap_frames: 30, enc_frames: 30, client_fresh: true, ..Default::default() };
+        let mut after = |kbps, from: u64, secs: u64| {
+            (from..from + secs).for_each(|s| {
+                l.tick(&m, &c, kbps, s * 1_000_000);
+            });
+            l.level
+        };
+        // Enough for three quarters of the size: not half, and not back and forth either.
+        assert_eq!([after(1_400, 0, 10), after(1_400, 10, 100)], [1, 1]);
+        assert_eq!([after(1_800, 110, 100), after(4_000, 210, 40)], [1, 0]);
     }
 
     /// A session on a link that carries it easily, but loses the tails of big pictures from 30 s

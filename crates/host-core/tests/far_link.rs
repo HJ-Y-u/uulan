@@ -193,8 +193,9 @@ struct Seen {
     frozen_ms: f64,
     keyframes_asked: u64,
     dropped: u64,
-    /// The bitrate aimed for, at the end.
+    /// The bitrate aimed for, on average, and how often it or the frame rate changed, per minute.
     mbit: f64,
+    changes: f64,
 }
 
 /// `settle`: seconds left out of everything but `first_ms`.
@@ -211,12 +212,18 @@ fn look(server: &Server, client: net::Client, t0: Instant, settle: f64, secs: f6
     let mut s = Seen::default();
     let (mut late, mut last, mut n) = (Vec::new(), None::<Instant>, 0);
     let mut settled = false;
+    let (mut aims, mut aim) = (Vec::new(), (0, 0));
     let trace = std::env::var_os("UULAN_FAR_LINK").is_some();
     let (mut half, mut worst, mut frames) = (Instant::now(), 0.0f64, 0);
     while t0.elapsed().as_secs_f64() < settle + secs {
         if !settled && t0.elapsed().as_secs_f64() >= settle {
             settled = true;
             client.stats.take();
+        }
+        if settled {
+            let now = (client.stats.target_kbps.load(Relaxed), client.stats.target_fps.load(Relaxed));
+            aims.push(now.0 as f64);
+            s.changes += (std::mem::replace(&mut aim, now) != now && aims.len() > 1) as u32 as f64 * 60.0 / secs;
         }
         let Ok(f) = client.frames.recv_timeout(Duration::from_millis(50)) else { continue };
         let now = Instant::now();
@@ -262,7 +269,8 @@ fn look(server: &Server, client: net::Client, t0: Instant, settle: f64, secs: f6
     }
     s.fps = n as f64 / secs;
     let st = client.stats.take();
-    (s.keyframes_asked, s.dropped, s.mbit) = (st.keyframe_requests, st.dropped, st.target_kbps as f64 / 1000.0);
+    (s.keyframes_asked, s.dropped) = (st.keyframe_requests, st.dropped);
+    s.mbit = aims.iter().sum::<f64>() / aims.len().max(1) as f64 / 1000.0;
     drop(client);
     server.disconnect();
     s
@@ -277,6 +285,8 @@ const LINKS: &[(&str, &str)] = &[
     ("跨省 丢包重", "rtt=60,loss=5,burst=2,mbit=30"),
     ("跨国", "rtt=120,loss=2,mbit=30"),
     ("跨洋", "rtt=200,loss=2,burst=2,mbit=20"),
+    ("手机流量", "rtt=50,loss=1,mbit=12,low=5,jitter=8"),
+    ("手机流量 很慢", "rtt=60,loss=2,mbit=3.5,jitter=8"),
 ];
 
 #[test]
@@ -294,13 +304,13 @@ fn table() {
             (name, std::thread::spawn(move || watch(link, 5.0, secs)))
         })
         .collect();
-    println!("| 线路 | 首帧 ms | 帧率 | 延迟 中位/95%/99% ms | 卡顿次数 | 卡住 ms | 要关键帧 | 丢帧 | 目标 Mbit/s |");
+    println!("| 线路 | 首帧 ms | 帧率 | 延迟 中位/95%/99% ms | 卡顿次数 | 卡住 ms | 要关键帧 | 丢帧 | 目标 Mbit/s | 每分钟调整 |");
     for (name, r) in runs {
         let s = r.join().unwrap();
         let [a, b, c] = s.late_ms;
         println!(
-            "| {name} | {:.0} | {:.1} | {a:.0} / {b:.0} / {c:.0} | {} | {:.0} | {} | {} | {:.1} |",
-            s.first_ms, s.fps, s.freezes, s.frozen_ms, s.keyframes_asked, s.dropped, s.mbit
+            "| {name} | {:.0} | {:.1} | {a:.0} / {b:.0} / {c:.0} | {} | {:.0} | {} | {} | {:.1} | {:.0} |",
+            s.first_ms, s.fps, s.freezes, s.frozen_ms, s.keyframes_asked, s.dropped, s.mbit, s.changes
         );
     }
 }

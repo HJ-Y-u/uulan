@@ -152,6 +152,10 @@ pub struct Udp {
     far_rtt_us: AtomicU64,
     /// How many packets get lost, in millionths.
     loss_ppm: AtomicU64,
+    pad_ppm: AtomicU64,
+    full: AtomicBool,
+    /// `Sender::extra_rows`.
+    extra_ppm: AtomicU64,
     /// It takes sound as Opus (CAP_OPUS), and what packs it while the viewer is far away.
     opus: AtomicBool,
     encoder: Mutex<Option<opus::Encoder>>,
@@ -217,6 +221,9 @@ impl Udp {
             audio_seq: AtomicU64::new(0),
             far_rtt_us: AtomicU64::new(0),
             loss_ppm: AtomicU64::new(0),
+            pad_ppm: AtomicU64::new(0),
+            full: AtomicBool::new(false),
+            extra_ppm: AtomicU64::new(0),
             opus: AtomicBool::new(false),
             encoder: Mutex::new(None),
             fec: AtomicBool::new(false),
@@ -276,7 +283,7 @@ impl Udp {
         }
         self.small.store(false, Relaxed);
         self.fec.store(false, Relaxed);
-        self.set_far(0, 0.0);
+        self.set_far(0, 0.0, 0.0, false);
         self.rtt_us.store(0, Relaxed);
         self.reset_queues();
     }
@@ -301,8 +308,11 @@ impl Udp {
     }
 
     /// The viewer is this round trip away and loses `loss` (0..1) of the packets; 0: it is close, and
-    /// asking again for what was lost is quick.
-    pub(crate) fn set_far(&self, rtt_us: u64, loss: f64) {
+    /// asking again for what was lost is quick. `pad`: repair packets on top of what that calls for, for
+    /// each packet of the picture; `full`: none but those, the link can't carry what it gets.
+    pub(crate) fn set_far(&self, rtt_us: u64, loss: f64, pad: f64, full: bool) {
+        self.full.store(full, Relaxed);
+        self.pad_ppm.store((pad * 1e6) as u64, Relaxed);
         self.far_rtt_us.store(rtt_us, Relaxed);
         self.loss_ppm.store((loss * 1e6) as u64, Relaxed);
     }
@@ -310,6 +320,11 @@ impl Udp {
     /// The viewer takes repair packets (and answers trains), and is far enough away.
     pub(crate) fn sends_repair(&self) -> bool {
         self.far_rtt_us.load(Relaxed) != 0 && self.fec.load(Relaxed)
+    }
+
+    /// The repair packets each frame gets because others weren't enough lately.
+    pub(crate) fn extra_rows(&self) -> f64 {
+        self.extra_ppm.load(Relaxed) as f64 / 1e6
     }
 
     /// Sends a train of packets at `kbps`, once the viewer's address is known and no video waits.
@@ -662,6 +677,8 @@ struct Sender {
     /// Repair packets per block beyond what the loss calls for: more while the viewer has to ask for
     /// packets all the same (they get lost in bunches).
     extra_rows: f64,
+    /// Of the padding (`Udp::set_far`), what didn't make a whole row yet.
+    pad: f64,
     /// Waits for the viewer's address, and for the first frame to go out before it.
     train: Option<(u32, u32)>,
     last_frame_id: u32,
@@ -680,6 +697,7 @@ impl Sender {
             order: VecDeque::new(),
             sound: VecDeque::new(),
             extra_rows: 0.0,
+            pad: 0.0,
             train: None,
             last_frame_id: 0,
             last_send: None,
@@ -800,10 +818,18 @@ impl Sender {
         let blocks = uulan_core::fec::blocks(e.count);
         let loss = self.udp.loss_ppm.load(Relaxed) as f64 / 1e6;
         let k = e.count.div_ceil(blocks);
-        let rows = uulan_core::fec::rows_for(k, loss, e.flags & VIDEO_F_KEY != 0);
-        let rows = (rows + self.extra_rows.round() as usize).min(k.max(2)).min(uulan_core::fec::MAX_ROWS);
-        // One frame in 250 asked for is fine.
-        self.extra_rows = (self.extra_rows - 0.002).max(0.0);
+        let key = e.flags & VIDEO_F_KEY != 0;
+        let mut rows = uulan_core::fec::rows_for(k, loss, key, self.udp.far_rtt_us.load(Relaxed));
+        if !self.udp.full.load(Relaxed) {
+            rows = (rows + self.extra_rows.round() as usize).min(uulan_core::fec::most_rows(k));
+        }
+        self.pad = (self.pad + k as f64 * self.udp.pad_ppm.load(Relaxed) as f64 / 1e6).min(8.0);
+        let rows = (rows + self.pad as usize).min(k.max(2)).min(uulan_core::fec::MAX_ROWS);
+        self.pad = self.pad.fract();
+        // One frame in 250 asked for is fine; fewer where that takes long.
+        let far = uulan_core::fec::trips(self.udp.far_rtt_us.load(Relaxed));
+        self.extra_rows = (self.extra_rows - 0.002 / (far * far)).max(0.0);
+        self.udp.extra_ppm.store((self.extra_rows * 1e6) as u64, Relaxed);
         if blocks > u8::MAX as usize || e.data.is_empty() {
             return;
         }
@@ -1138,7 +1164,7 @@ mod tests {
                 }
             }
         };
-        udp.set_far(50_000, 0.01);
+        udp.set_far(50_000, 0.01, 0.0, false);
         udp.send_audio(&[7; 512], 2, 48_000, 0, TOKEN);
         assert_eq!(next(), (2, 256, 0, 8 + AUDIO_HEADER + 1024), "an older viewer");
         udp.set_opus(true);
@@ -1150,7 +1176,7 @@ mod tests {
             assert!(ch == 2 | AUDIO_OPUS && frames == 240 && n < 450, "{ch} {frames} {n}");
             assert!(us.abs_diff(1_000_000 + i * 5_000) < 10, "packet {i} at {us}");
         }
-        udp.set_far(0, 0.0);
+        udp.set_far(0, 0.0, 0.0, false);
         udp.send_audio(&[7; 512], 2, 48_000, 2_000_000, TOKEN);
         assert_eq!(next(), (2, 256, 2_000_000, 8 + AUDIO_HEADER + 1024), "close again");
         udp.close();

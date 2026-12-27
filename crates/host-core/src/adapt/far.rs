@@ -3,12 +3,16 @@
 //! ([`super::controller`], [`super::pace`]). Here the round trip is long to begin with, some packets
 //! get lost whatever is sent, and what the link carries has to be found out:
 //!
-//! - It starts at [`START_KBPS`] and goes up by a sixth each time until packets begin to queue, then
-//!   in small steps. Only while the picture uses it: a still screen says nothing about the link.
+//! - It starts at [`START_KBPS`] and goes up by a sixth each time until packets begin to queue. Only
+//!   while the picture uses it: a still screen says nothing about the link.
+//! - From then on it stays: at 85 % of what the link carried, for [`HOLD_US`]. Then the link is
+//!   asked for more with repair packets on top ([`FarLink::pad`]), and the picture gets it only once
+//!   that went well: a try too many costs the picture nothing. Each one that failed doubles the time
+//!   to the next.
 //! - So as not to wait for that, at the start and while the screen is still, a train of packets goes
 //!   out now and then ([`FarLink::probe`]): how far apart they arrive is what the link carries.
-//! - Full shows in the round trip: packets that queue take longer than the least it took lately.
-//!   Then the bitrate goes to what arrived meanwhile, and a bit below for the queue to empty.
+//! - Full shows in the round trip: packets that queue take longer than the least it took lately, and
+//!   than it varies on this link anyway (mobile data: by 10 ms and more). Then the bitrate goes to what arrived meanwhile, and a bit below for the queue to empty.
 //! - Loss alone counts only when it is far more than this link usually has: it is repaired
 //!   (`uulan_core::fec`), and slowing down doesn't make it less.
 
@@ -22,9 +26,21 @@ const WINDOW_US: u64 = 30_000_000;
 /// Packets are sent this much faster than the bitrate: a frame shouldn't take its whole interval, but
 /// not all of it should hit the narrowest hop at once.
 const PACE: f64 = 2.5;
+/// And no faster than this times what the link carries, once that is known: what is too much waits
+/// here, where a newer picture takes its place, and not in a router that drops it.
+const PACE_KNOWN: f64 = 1.2;
 /// Region updates keep to a slow link by waiting for the last ones to be sent, so that has to take as
 /// long as it does on the link.
 const PACE_REGIONS: f64 = 1.15;
+/// Of what the link carries. The rest is for pictures bigger than the others.
+const SETTLE: f64 = 0.85;
+/// Before the link is asked for more, and the longest that gets.
+const HOLD_US: u64 = 8_000_000;
+const HOLD_MAX_US: u64 = 30_000_000;
+/// How much more at most, in the first try and after others that went well; and what of it all the
+/// picture gets then, so that it never fills the link to the brink.
+const PADS: [f64; 3] = [0.15, 0.25, 0.35];
+const PROVEN: f64 = 0.92;
 /// A train is sent this much faster than the bitrate it is to prove, and never faster than that.
 const PROBE_PACE: f64 = 1.2;
 const PROBE_MAX_KBPS: f64 = 200_000.0;
@@ -67,19 +83,40 @@ pub struct FarLink {
     /// Least round trips by the time they were reported.
     rtts: VecDeque<(u64, u64)>,
     queue_us: u64,
+    /// What a round trip is longer than the least when nothing queues, and its 95th percentile longer
+    /// than that.
+    noise_us: f64,
+    spread_us: f64,
+    reports: u32,
     /// Until the first sign of a full link.
     starting: bool,
     /// What it was full at.
     full_at: f64,
+    /// The most it carried before it got full, and whether it does again.
+    carried: f64,
+    again: bool,
+    /// After a cut, until the queue is gone.
+    settling: bool,
     next_raise_us: u64,
+    /// The next try with more, and how long one is put off for; the one under way: how much, and since
+    /// when; and how many went well in a row.
+    hold_until_us: u64,
+    hold_us: u64,
+    trying: Option<(f64, u64)>,
+    went_well: usize,
+    /// The viewer takes repair packets.
+    repairs: bool,
     next_cut_us: u64,
+    /// Whether that is because of a try.
+    tried: bool,
     /// The loss this link usually has; and lately, for how much to repair.
     usual_loss: f64,
     loss: f64,
     much_loss: u32,
-    /// Cuts in a row that didn't make the queue shorter, and the bitrate and queue before them.
+    /// Cuts in a row that didn't make the queue shorter, and before them the bitrate, what was sent and
+    /// the queue.
     in_vain: u32,
-    before: (f64, u64),
+    before: (f64, f64, u64),
     /// The picture uses the bitrate.
     used: bool,
     /// The train on its way: its number, the bitrate it is to prove, and since when.
@@ -100,15 +137,27 @@ impl FarLink {
             kbps: START_KBPS.min(max_kbps).max(FLOOR_KBPS) as f64,
             rtts: VecDeque::from([(now_us, rtt_us)]),
             queue_us: 0,
+            noise_us: 0.0,
+            spread_us: 0.0,
+            reports: 2,
             starting: true,
             full_at: f64::INFINITY,
+            carried: 0.0,
+            again: false,
+            settling: false,
+            hold_until_us: 0,
+            hold_us: HOLD_US,
+            trying: None,
+            went_well: 0,
+            repairs: true,
             next_raise_us: 0,
             next_cut_us: 0,
+            tried: false,
             usual_loss: 0.01,
             loss: 0.01,
             much_loss: 0,
             in_vain: 0,
-            before: (0.0, 0),
+            before: (0.0, 0.0, 0),
             used: false,
             train: None,
             trains: 0,
@@ -130,7 +179,7 @@ impl FarLink {
     }
 
     pub fn loss(&self) -> f64 {
-        self.loss
+        if self.full() { self.loss.min(self.usual_loss) } else { self.loss }
     }
 
     /// The link carries less than was asked for, as far as is known.
@@ -138,9 +187,28 @@ impl FarLink {
         self.full_at.is_finite() && self.kbps < self.max_kbps as f64 * 0.95
     }
 
+    /// Repair packets to send on top of what the loss calls for, for each packet of the picture: does
+    /// the link carry more?
+    pub fn pad(&self) -> f64 {
+        self.trying.map_or(0.0, |(pad, _)| pad)
+    }
+
+    /// It can't carry what it gets: what gets lost is no longer the link's usual loss, and repairing it
+    /// would fill it even more.
+    pub fn full(&self) -> bool {
+        self.in_vain > 0 || self.much_loss > 0 || self.queue_us > (self.rtt_us() / 4).clamp(15_000, 40_000)
+    }
+
+    pub fn takes_repair(&mut self, yes: bool) {
+        self.repairs = yes;
+    }
+
     pub fn pace_mbps(&self, regions: bool) -> u32 {
-        let rate = self.kbps / 1000.0 * if regions { PACE_REGIONS } else { PACE };
-        rate.ceil().max(2.0) as u32
+        let all = self.kbps * (1.0 + self.pad());
+        // (While a queue empties, no more than what comes out of it.)
+        let known = if self.settling { 1.0 } else { PACE_KNOWN };
+        let rate = if regions { all * PACE_REGIONS } else { (all * PACE).min(self.full_at.max(all) * known) };
+        (rate / 1000.0).round().max(2.0) as u32
     }
 
     /// Whether to send a train of packets now: its number, and how fast (kbit/s).
@@ -162,21 +230,30 @@ impl FarLink {
 
     pub fn on_train(&mut self, t: &Train, now_us: u64) {
         let Some((_, aim, _)) = self.train.take_if(|(id, _, _)| *id == t.id) else { return };
-        if t.got * 5 < t.count * 4 || t.span_us == 0 || self.in_vain > 0 {
+        let sent = (aim * PROBE_PACE).min(PROBE_MAX_KBPS);
+        let got = t.bytes as f64 * 8_000.0 / t.span_us.max(1) as f64;
+        // Many lost say nothing, unless the rest came much slower too: more than a narrow link holds.
+        let lost = t.got * 5 < t.count * 4 && (t.got < 5 || got > sent * 0.6);
+        if lost || t.span_us == 0 || self.in_vain > 0 {
             return;
         }
-        let sent = (aim * PROBE_PACE).min(PROBE_MAX_KBPS);
-        let got = t.bytes as f64 * 8_000.0 / t.span_us as f64;
         let all = got > sent * 0.85;
         // (Room for the queue of a key frame to empty.)
         let fits = if all { aim } else { got * 0.8 };
         let old = self.kbps;
-        if fits > old {
+        if fits > old && fits < old * 1.1 && !self.starting && !all {
+            // As good as what it is.
             self.less = 0;
+        } else if fits > old {
+            (self.less, self.settling) = (0, false);
             self.kbps = fits.min(self.max_kbps as f64);
             self.raised = (self.kbps, now_us);
             // Reports from before it say nothing about it.
             self.next_raise_us = now_us + self.rtt_us() + 700_000;
+        } else if self.starting && !all {
+            // Less than it began with. The next reports are still about what was sent before.
+            self.kbps = fits.max(FLOOR_KBPS as f64);
+            self.next_cut_us = now_us + self.rtt_us() + 1_500_000;
         } else if !self.used && fits < old * 0.7 {
             // The path got narrower meanwhile. (One train alone may just have been held up.)
             self.less += 1;
@@ -184,7 +261,7 @@ impl FarLink {
                 self.next_train_us = now_us + 1_000_000;
                 return;
             }
-            self.less = 0;
+            (self.less, self.settling) = (0, false);
             self.kbps = fits.max(FLOOR_KBPS as f64);
         } else {
             self.less = 0;
@@ -194,7 +271,9 @@ impl FarLink {
             return;
         }
         self.full_at = if all { f64::INFINITY } else { got.max(self.kbps) };
+        (self.carried, self.again) = (got.max(self.kbps), false);
         self.starting = false;
+        self.hold_until_us = self.hold_until_us.max(now_us + self.hold_us);
         let new = (self.kbps - old).abs() > old * 0.1;
         self.train_every_us = if new { PROBE_EVERY_US } else { (self.train_every_us * 2).min(PROBE_SELDOM_US) };
         self.next_train_us = now_us + self.train_every_us;
@@ -207,70 +286,77 @@ impl FarLink {
             self.rtts.push_back((now_us, r.rtt_min_us));
         }
         let base = self.rtt_us();
+        let usual = base + self.noise_us as u64;
         // A report of nothing but loss: the pings got lost in the same queue.
         // A round trip that was never short is a queue and not jitter; while that grows, the longest
         // is the latest one. (Behind one frame of the picture a ping waits a few ms, and all of a
         // report's may: they go out every third frame.)
         let queue = match r.rtt_min_us {
             0 => self.queue_us,
-            min if min > base + 8_000 && min > base + self.queue_us => r.rtt_p95_us.max(min) - base,
-            min => min - base,
+            min if min > usual + 8_000 && min > usual + self.queue_us => {
+                r.rtt_p95_us.saturating_sub(self.spread_us as u64).max(min) - usual
+            }
+            min => min.saturating_sub(usual),
         };
         // Next to nothing on its way: whatever makes the round trip longer (Wi-Fi asleep between two
         // packets, somebody else's download), sending less doesn't make it shorter.
         let little = self.kbps * 0.15;
         let still = (r.now_kbps as f64) < little && (r.expected as f64) * 1200.0 * 8.0 / 500.0 < little;
         let last = std::mem::replace(&mut self.queue_us, queue);
+        let full = queue > (base / 4).clamp(15_000, 40_000);
+        if r.rtt_min_us > 0 && (still || !full) {
+            self.reports += 1;
+            let k = if still { 0.1 } else { 0.05 };
+            // (On the way up to a full link it is rather the first of a queue.)
+            if still || !self.starting {
+                self.noise_us += (((r.rtt_min_us - base) as f64).min(15_000.0) - self.noise_us) * k;
+            }
+            // (The first few tell the most.)
+            let k = (1.0 / self.reports as f64).max(k);
+            self.spread_us += ((r.rtt_p95_us.saturating_sub(r.rtt_min_us) as f64).min(40_000.0) - self.spread_us) * k;
+        }
         if still {
-            (self.used, self.in_vain, self.much_loss) = (false, 0, 0);
+            (self.used, self.in_vain, self.much_loss, self.trying) = (false, 0, 0, None);
             return;
         }
-        let full = queue > (base / 4).clamp(15_000, 40_000);
-        self.much_loss = if r.expected >= 50 && share > (2.0 * self.usual_loss + 0.05).max(0.1) { self.much_loss + 1 } else { 0 };
-        let arrived = r.sent_kbps as f64 * (1.0 - share);
+        // (Loss that has nothing to do with what is sent doesn't get less with it.)
+        let busy = r.sent_kbps as f64 > self.kbps * 0.4;
+        let much = busy && r.expected >= 50 && share > (2.0 * self.usual_loss + 0.05).max(0.1);
+        self.much_loss = if much { self.much_loss + 1 } else { 0 };
         let filling = queue > (base / 8).clamp(7_500, 20_000);
         // What a full link drops isn't to be repaired: that would fill it even more.
         if r.expected >= 20 && !filling && last < 40_000 {
             // Up quickly, down slowly: too much repair costs little, too little a round trip.
-            let k = if share > self.loss { 0.4 } else { 0.04 } * (r.expected as f64 / 200.0).min(1.0);
-            self.loss += (share.min(0.2) - self.loss) * k;
+            // (All of a sudden a lot: rather a queue that overflowed.)
+            let k = if share > self.loss { 0.4 } else { 0.05 } * (r.expected as f64 / 200.0).min(1.0);
+            self.loss += (share.min(if much { 0.05 } else { 0.2 }) - self.loss) * k;
+        }
+        // (During a try the longest round trips count too: they show the queue a report earlier.)
+        let late = r.rtt_p95_us.saturating_sub(usual + self.spread_us as u64);
+        let grows = late > (base / 4).clamp(15_000, 30_000).max(self.spread_us as u64);
+        if (filling || grows || self.much_loss > 0) && self.trying.is_some() {
+            // It doesn't carry more. How fast the queue grew says what it does carry; and a bit less
+            // than that for a second, for the queue to empty.
+            self.failed(now_us);
+            let grew = queue.max(late).saturating_sub(last) as f64 / 500_000.0;
+            self.full_at = (r.sent_kbps as f64 * (1.0 - share) / (1.0 + grew)).clamp(self.kbps * 0.9, self.kbps * 1.5);
+            if self.used {
+                self.kbps = self.kbps.min(self.full_at * 0.8);
+                self.settling = true;
+                self.next_raise_us = now_us + base + 700_000;
+            }
+            self.carried = self.full_at;
+            (self.next_cut_us, self.tried) = (self.next_cut_us.max(now_us + base + 700_000), true);
         }
 
         if full || self.much_loss >= 2 {
-            if now_us < self.next_cut_us {
-                return;
+            // Emptying already: it only takes time. And with little on its way, one report is no proof.
+            let emptying = full && last.saturating_sub(queue) > (last / 5).max(5_000);
+            // (No try did that, the link got narrower.)
+            let narrower = self.tried && share > 0.25;
+            if (now_us >= self.next_cut_us || narrower) && !emptying && (busy || last >= queue / 2) {
+                self.cut(r, share, last, base, now_us);
             }
-            // Emptying already: it only takes time.
-            if full && last.saturating_sub(queue) > (last / 5).max(5_000) {
-                return;
-            }
-            if self.in_vain == 0 {
-                self.before = (self.kbps, queue);
-            } else if self.in_vain >= 3 && queue * 5 > self.before.1 * 4 && self.kbps < self.before.0 / 2.0 {
-                // Half the bitrate changed nothing: the way itself got longer.
-                self.rtts = VecDeque::from([(now_us, r.rtt_min_us.max(1))]);
-                self.kbps = self.before.0 * 0.9;
-                (self.in_vain, self.queue_us) = (0, 0);
-                return;
-            }
-            // As much as got through (unless the picture didn't need more), and less while a long
-            // queue empties.
-            let filled = r.sent_kbps as f64 > self.kbps * 0.7 && arrived > self.kbps * 0.5;
-            let fits = if filled { arrived.min(self.kbps) } else { self.kbps * 0.85 };
-            if self.in_vain == 0 {
-                // (Later ones only empty the queue.)
-                self.full_at = fits;
-            }
-            self.in_vain += 1;
-            self.starting = false;
-            let empty = if queue > 80_000 { 0.72 } else { 0.88 };
-            self.kbps = (fits * empty).max(FLOOR_KBPS as f64);
-            let (raised, at) = self.raised;
-            if now_us.saturating_sub(at) < 2 * base + 3_000_000 && self.kbps < raised * 0.65 {
-                (self.next_train_us, self.raised) = (now_us + PROBE_FOOLED_US, (0.0, 0));
-            }
-            self.next_cut_us = now_us + base + 700_000;
-            self.next_raise_us = now_us + base + 1_500_000;
             return;
         }
         self.in_vain = 0;
@@ -281,23 +367,114 @@ impl FarLink {
         if self.starting && queue > 5_000 && last > 5_000 {
             // About full. Another big step would overflow the queue before that showed here.
             self.starting = false;
-            self.full_at = self.kbps;
+            // (The step before that surely went through.)
+            (self.full_at, self.carried) = (self.kbps, self.kbps / 1.17);
+            self.hold_until_us = now_us + self.hold_us;
         }
         self.used = r.sent_kbps as f64 > self.kbps * 0.6;
-        if !self.used || filling || self.much_loss > 0 || now_us < self.next_raise_us {
+        if filling || self.much_loss > 0 || now_us < self.next_raise_us {
             return;
         }
-        let step = if self.starting {
-            1.17
-        } else if self.kbps < self.full_at * 0.8 || self.kbps > self.full_at * 1.5 {
-            // (Far beyond: it carries more than it did then. A little beyond may be the brink.)
-            1.1
-        } else {
-            1.03
-        };
-        self.kbps = (self.kbps * step).min(self.max_kbps as f64);
-        // What it does shows a round trip later, and in the report after that.
-        self.next_raise_us = now_us + base + if self.starting { 700_000 } else { 400_000 };
+        let max = self.max_kbps as f64;
+        // More got through than it was thought to carry (an encoder does as it likes now and then).
+        let proven = r.sent_kbps as f64 * (1.0 - share) * SETTLE;
+        if proven > self.kbps * 1.15 && last < 5_000 && self.trying.is_none() {
+            self.settling = false;
+            self.kbps = proven.min(max);
+            self.full_at = self.full_at.max(proven / SETTLE);
+            self.next_raise_us = now_us + base + 700_000;
+        } else if self.settling {
+            // Where it stays.
+            self.settling = false;
+            self.kbps = (self.full_at * SETTLE).clamp(self.kbps, max);
+        } else if !self.used {
+            self.trying = None;
+        } else if self.starting {
+            self.kbps = (self.kbps * 1.17).min(max);
+            // What it does shows a round trip later, and in the report after that.
+            self.next_raise_us = now_us + base + 700_000;
+        } else if self.kbps < max && now_us >= self.hold_until_us {
+            match self.trying {
+                None if self.repairs => {
+                    // Just past what it carried once; further only if it does again.
+                    let goal = self.carried * if self.again { 1.08 } else { 1.04 };
+                    let most = PADS[self.went_well.min(PADS.len() - 1)];
+                    self.trying = Some(((goal / self.kbps - 1.0).clamp(0.06, most), now_us));
+                }
+                // (The picture itself has to try it.)
+                None => self.went_up(self.kbps * 1.08, 1.0, now_us + base + 2_500_000),
+                Some((pad, at)) if now_us - at >= base + 1_400_000 => {
+                    self.trying = None;
+                    // (A picture that needs less than it has proves nothing.)
+                    if r.sent_kbps as f64 > self.kbps * 0.8 {
+                        self.went_up(self.kbps * (1.0 + pad), PROVEN, now_us + base + 400_000);
+                    } else {
+                        self.hold_until_us = now_us + self.hold_us;
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    /// The link carries `kbps`, and the picture gets this `share` of it.
+    fn went_up(&mut self, kbps: f64, share: f64, next_us: u64) {
+        self.kbps = (kbps * share).min(self.max_kbps as f64);
+        self.full_at = self.full_at.max(kbps);
+        self.again |= kbps >= self.carried;
+        self.carried = self.carried.max(kbps);
+        (self.hold_until_us, self.hold_us) = (next_us, HOLD_US);
+        self.went_well += 1;
+    }
+
+    /// It doesn't, for now.
+    fn failed(&mut self, now_us: u64) {
+        (self.trying, self.went_well, self.again) = (None, 0, false);
+        self.hold_until_us = now_us + self.hold_us;
+        self.hold_us = (self.hold_us * 2).min(HOLD_MAX_US);
+    }
+
+    /// The link is full. `last`: the queue at the report before.
+    fn cut(&mut self, r: &Report, share: f64, last: u64, base: u64, now_us: u64) {
+        let queue = self.queue_us;
+        if self.in_vain == 0 {
+            self.before = (self.kbps, r.sent_kbps as f64, queue);
+        } else if self.in_vain >= 3 && queue * 5 > self.before.2 * 4 && (r.sent_kbps as f64) < self.before.1 / 2.0 {
+            // Half the bitrate changed nothing: the way itself got longer.
+            self.rtts = VecDeque::from([(now_us, r.rtt_min_us.max(1))]);
+            self.kbps = self.before.0 * 0.9;
+            (self.full_at, self.in_vain, self.queue_us, self.settling) = (self.before.0, 0, 0, false);
+            return;
+        }
+        // As much as got through (what the queue grew by hasn't yet), unless the picture didn't need
+        // more; and less while a long queue empties.
+        let arrived = r.sent_kbps as f64 * (1.0 - share) / (1.0 + queue.saturating_sub(last) as f64 / 1e6);
+        // (Many lost: that was all it carries, though pictures were held back meanwhile.)
+        let filled = r.sent_kbps as f64 > self.kbps * 0.7 || share > 0.15;
+        let least = self.kbps * if self.in_vain == 0 { 0.5 } else { 0.6 };
+        let fits = if filled { arrived.clamp(least, self.kbps) } else { self.kbps * 0.85 };
+        if self.in_vain == 0 {
+            self.full_at = fits;
+            (self.trying, self.went_well, self.again, self.tried) = (None, 0, false, false);
+            if self.starting {
+                self.carried = fits;
+            }
+            // (With many lost that is only a rough guess, and rather too little.)
+            (self.hold_until_us, self.hold_us) = (now_us + if share > 0.15 { HOLD_US / 2 } else { HOLD_US }, HOLD_US);
+        }
+        // (The queue didn't get shorter: it was still too much.)
+        self.full_at = self.full_at.min(fits);
+        self.in_vain += 1;
+        (self.starting, self.settling) = (false, true);
+        let empty = if queue > 80_000 { 0.72 } else { 0.88 };
+        self.kbps = (fits * empty).max(FLOOR_KBPS as f64);
+        let (raised, at) = self.raised;
+        if now_us.saturating_sub(at) < 2 * base + 3_000_000 && self.kbps < raised * 0.65 {
+            (self.next_train_us, self.raised) = (now_us + PROBE_FOOLED_US, (0.0, 0));
+        }
+        // (What was lost before the first cut is still sent again.)
+        self.next_cut_us = now_us + base + if self.in_vain == 1 { 1_100_000 } else { 700_000 };
+        self.next_raise_us = now_us + base + 1_200_000;
     }
 }
 
@@ -344,7 +521,7 @@ mod tests {
         for i in 0..secs * 2 {
             let t = i as f64 / 2.0;
             let (mbit, rtt, loss) = link(t);
-            let sent = far.kbps() as f64;
+            let sent = far.kbps() as f64 * (1.0 + far.pad());
             let before = queue;
             queue += (sent / 1000.0 / mbit - 1.0) * 500.0;
             let dropped = (queue - 150.0).max(0.0) / 500.0;
@@ -388,9 +565,9 @@ mod tests {
     #[test]
     fn it_follows_a_link_that_changes() {
         // 30 Mbit/s, 8 for a while, 30 again.
-        let (rates, _) = over(&mut |t| (if (30.0..60.0).contains(&t) { 8.0 } else { 30.0 }, 50.0, 0.01), 100, 50_000);
+        let (rates, _) = over(&mut |t| (if (30.0..60.0).contains(&t) { 8.0 } else { 30.0 }, 50.0, 0.01), 120, 50_000);
         assert!(average(&rates[80..118]) < 8.5, "{rates:?}");
-        assert!(average(&rates[160..]) > 20.0, "{rates:?}");
+        assert!(average(&rates[200..]) > 20.0, "{rates:?}");
         // A detour of 80 ms: no queue, though it looks like one.
         let (rates, _) = over(&mut |t| (30.0, if t < 30.0 { 50.0 } else { 130.0 }, 0.0), 80, 25_000);
         assert!(average(&rates[120..]) > 18.0, "{rates:?}");

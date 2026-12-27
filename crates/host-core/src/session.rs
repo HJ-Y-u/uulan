@@ -12,7 +12,7 @@ use crate::privacy::PrivacyCtl;
 use crate::regions::pace::Motion;
 use crate::second_screen::SecondScreen;
 use crate::server::{Server, Status, Through};
-use crate::stream::{effective_kbps, hidden_kbps, sharp_pointer_scale, Geometry, RegionRates};
+use crate::stream::{effective_kbps, hidden_kbps, sharp_pointer_scale, window_size, Geometry, RegionRates};
 use crate::telemetry::{TelemetryDelta, TelemetryInbox};
 use crate::telemetry_log::{self, TelemetryLog};
 use serde_json::json;
@@ -1020,12 +1020,13 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream, waiting: crate::server
     if info.chroma_444 {
         granted |= F_CHROMA_444;
     }
-    let ctrl = controller(info.base, now_us());
+    let mut ctrl = controller(info.base, now_us());
+    ctrl.codec(info.hevc);
     let mut adapt = Adaptation::new(ctrl, PaceController::new(server.opts.pace_max_mbps), telemetry);
     adapt.first_rtt(first_rtt);
     if let Some(rtt) = far_rtt {
         adapt.go_far(rtt, now_us());
-        server.udp.set_far(rtt, 0.01);
+        server.udp.set_far(rtt, 0.01, 0.0, false);
         log(format!("the viewer is far away: {} ms", rtt / 1000));
     }
     if door {
@@ -1301,13 +1302,18 @@ impl Control {
     /// The frame rate and bitrate aimed for, at the session's full size.
     fn targets(&self) -> (u32, u32) {
         let c = &self.adapt.ctrl;
-        self.regions.now(c.fps(), c.kbps(), c.net_cap_kbps())
+        self.regions.now(c.fps(), c.kbps(), c.net_cap_kbps(), c.most_fps())
     }
 
     /// What the encoder gets: for the stream's size, and for a minimized viewer.
     fn rate_now(&self) -> (u32, u32) {
         let (fps, kbps) = self.targets();
-        let kbps = effective_kbps(kbps, self.geometry.base, self.geometry.cur);
+        // (A picture made smaller because a far link is slow gets all of what that carries.)
+        let base = match self.geometry.congest {
+            level if level > 0 && self.adapt.far().is_some() => window_size(self.geometry.base, None, level),
+            _ => self.geometry.base,
+        };
+        let kbps = effective_kbps(kbps, base, self.geometry.cur);
         if self.hidden {
             (HIDDEN_FPS, hidden_kbps(kbps, fps))
         } else {
@@ -1530,6 +1536,7 @@ impl Control {
             regions: self.regions.active(),
             sent_bytes: u.bytes,
             repair_bytes: u.repair_bytes,
+            repairs: s.udp.sends_repair().then(|| s.udp.extra_rows()),
         };
         if other_rate {
             (host.cap_frames, host.enc_superseded, host.enc_queue) = (v.encoded, 0, Default::default());
@@ -1589,7 +1596,8 @@ impl Control {
             }
         }
         let (rtt, loss) = self.adapt.far().unwrap_or_default();
-        s.udp.set_far(rtt, loss);
+        let (pad, full) = self.adapt.pad();
+        s.udp.set_far(rtt, loss, pad, full);
         self.retarget(reason);
         self.try_resize("window");
         if let Some(t) = &self.tlog {

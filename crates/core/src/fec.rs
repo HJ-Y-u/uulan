@@ -118,14 +118,25 @@ pub fn recover(data: &mut [u8], unit: usize, have: &[bool], blocks: usize, b: us
     true
 }
 
+/// The most that repairing may take: half as much as the picture. Where that isn't enough, more of it
+/// would only leave less for the picture.
+pub fn most_rows(k: usize) -> usize {
+    k.div_ceil(2).clamp(1, MAX_ROWS)
+}
+
+/// How much a round trip for a lost packet hurts, next to one of 50 ms.
+pub fn trips(rtt_us: u64) -> f64 {
+    (rtt_us as f64 / 50_000.0).clamp(1.0, 4.0)
+}
+
 /// Repair packets for a block of `k` fragments on a link that loses `loss` (0..1) of them, so that
-/// about one frame in 100 (`key`: 1000) still needs more. At least one, at most half as many as
-/// fragments.
-pub fn rows_for(k: usize, loss: f64, key: bool) -> usize {
+/// about one frame in 100 still needs more; one in 1000 for a keyframe (`key`), and the fewer the
+/// longer the round trip is that each of them takes. At least one, at most [`most_rows`].
+pub fn rows_for(k: usize, loss: f64, key: bool, rtt_us: u64) -> usize {
     // Losses come in bunches, and the measure lags behind.
     let p = (loss * 1.5).clamp(0.005, 0.25);
-    let enough = if key { 0.999 } else { 0.99 };
-    let most = k.div_ceil(2).clamp(1, MAX_ROWS);
+    let enough = 1.0 - (0.01 / trips(rtt_us).powi(2)).min(if key { 0.001 } else { 0.01 });
+    let most = most_rows(k);
     (1..most).find(|&rows| {
         let n = (k + rows) as f64;
         // P(at most `rows` of n lost)
@@ -201,10 +212,11 @@ mod tests {
 
     #[test]
     fn more_loss_more_repair_packets() {
-        assert_eq!([1, 2, 14, 60].map(|k| rows_for(k, 0.0, false)), [1, 1, 1, 2]);
-        let at = |loss| rows_for(14, loss, false);
+        assert_eq!([1, 2, 14, 60].map(|k| rows_for(k, 0.0, false, 50_000)), [1, 1, 1, 2]);
+        let at = |loss| rows_for(14, loss, false, 50_000);
         assert!(at(0.01) == 2 && (2..=3).contains(&at(0.03)) && at(0.05) > at(0.02) && at(0.3) == 7, "{:?}", [0.01, 0.02, 0.03, 0.05].map(at));
-        assert!(rows_for(100, 0.02, true) > rows_for(100, 0.02, false));
+        assert!(rows_for(100, 0.02, true, 0) > rows_for(100, 0.02, false, 0));
+        assert!(rows_for(20, 0.02, false, 200_000) > rows_for(20, 0.02, false, 60_000));
     }
 
     /// What it costs, `cargo test --release -p uulan-core fec_speed -- --ignored --nocapture`.
