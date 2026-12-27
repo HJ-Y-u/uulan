@@ -16,6 +16,7 @@ use sctp_proto::{
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -421,7 +422,8 @@ fn to_host(hub: &Hub, viewer: SocketAddr) -> Result<Pipe> {
     let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
     s.bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())?;
     let local = s.local_addr()?.as_socket().ok_or_else(|| anyhow!("no address"))?;
-    let is_viewers = hub.inside.enters(local, SocketAddr::new(viewer.ip().to_canonical(), viewer.port()));
+    let outside = Arc::new(AtomicBool::new(crate::outside(viewer.ip())));
+    let is_viewers = hub.inside.enters(local, SocketAddr::new(viewer.ip().to_canonical(), viewer.port()), outside);
     s.connect(&SocketAddr::from((Ipv4Addr::LOCALHOST, hub.inside.ports().0)).into())?;
     s.set_nonblocking(true)?;
     let tcp = TcpStream::from_std(s.into())?;

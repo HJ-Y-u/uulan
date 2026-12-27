@@ -199,8 +199,8 @@ struct Seen {
 }
 
 /// `settle`: seconds left out of everything but `first_ms`.
-fn watch(link: Option<Spec>, settle: f64, secs: f64) -> Seen {
-    let opts = Options { port: 0, password: "pw".into(), discovery: false, ..Default::default() };
+fn watch(link: Option<Spec>, outside: bool, settle: f64, secs: f64) -> Seen {
+    let opts = Options { port: 0, password: "pw".into(), discovery: false, outside, ..Default::default() };
     let server = Server::start(Arc::new(FakeHost { office: false, ..Default::default() }), opts).unwrap();
     let t0 = Instant::now();
     let client = net::connect_over("127.0.0.1", server.port(), &params(), link).unwrap();
@@ -279,6 +279,10 @@ fn look(server: &Server, client: net::Client, t0: Instant, settle: f64, secs: f6
 const LINKS: &[(&str, &str)] = &[
     ("同一局域网", ""),
     ("局域网 2% 丢包", "rtt=2,loss=2"),
+    ("同城很近，按局域网", "rtt=8,loss=0.5,mbit=50"),
+    ("同城很近", "rtt=8,loss=0.5,mbit=50"),
+    ("同城很近 上行窄，按局域网", "rtt=8,loss=0.5,mbit=15"),
+    ("同城很近 上行窄", "rtt=8,loss=0.5,mbit=15"),
     ("同城", "rtt=20,loss=0.5,mbit=50"),
     ("跨省", "rtt=50,loss=1,mbit=30"),
     ("跨省 上行窄", "rtt=50,loss=1,mbit=10"),
@@ -287,6 +291,9 @@ const LINKS: &[(&str, &str)] = &[
     ("跨洋", "rtt=200,loss=2,burst=2,mbit=20"),
     ("手机流量", "rtt=50,loss=1,mbit=12,low=5,jitter=8"),
     ("手机流量 很慢", "rtt=60,loss=2,mbit=3.5,jitter=8"),
+    ("很差 窄", "rtt=80,loss=5,burst=2,mbit=1.5,jitter=10"),
+    ("很差 丢包", "rtt=80,loss=12,burst=3,mbit=8,jitter=10"),
+    ("很差 忽快忽慢", "rtt=80,loss=5,burst=2,mbit=6,low=1,jitter=10"),
 ];
 
 #[test]
@@ -298,10 +305,11 @@ fn table() {
     let only = std::env::var("UULAN_FAR_LINK").ok();
     let runs: Vec<_> = LINKS
         .iter()
-        .filter(|(name, _)| only.as_ref().is_none_or(|o| o == name))
+        .filter(|(name, _)| only.as_ref().is_none_or(|o| o.split('|').any(|o| o == *name)))
         .map(|(name, link)| {
             let link = (!link.is_empty()).then(|| Spec::parse(link).unwrap());
-            (name, std::thread::spawn(move || watch(link, 5.0, secs)))
+            let outside = !name.contains("局域网");
+            (name, std::thread::spawn(move || watch(link, outside, 5.0, secs)))
         })
         .collect();
     println!("| 线路 | 首帧 ms | 帧率 | 延迟 中位/95%/99% ms | 卡顿次数 | 卡住 ms | 要关键帧 | 丢帧 | 目标 Mbit/s | 每分钟调整 |");
@@ -431,7 +439,7 @@ fn how_soon() {
     let runs: Vec<_> = LINKS
         .iter()
         .skip(2)
-        .filter(|(name, _)| only.as_ref().is_none_or(|o| o == name))
+        .filter(|(name, _)| only.as_ref().is_none_or(|o| o.split('|').any(|o| o == *name)))
         .flat_map(|(name, link)| [false, true].map(|office| (name, office, Spec::parse(link).unwrap())))
         .map(|(name, office, link)| (name, office, std::thread::spawn(move || run(office, link))))
         .collect();

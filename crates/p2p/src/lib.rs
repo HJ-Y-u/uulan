@@ -26,7 +26,7 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, T
 use std::any::Any;
 use std::collections::HashMap;
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -176,13 +176,42 @@ impl Straight {
 
     fn takes(&self, p: &FourTuple) -> bool {
         let FourTuple::Ip { remote, .. } = p else { return false };
-        match (self, remote.ip().to_canonical()) {
-            (Straight::Any, _) => true,
-            (Straight::Far, IpAddr::V4(a)) => !(a.is_private() || a.is_loopback() || a.is_link_local() || names::fake(&a)),
-            (Straight::Far, IpAddr::V6(a)) => a.segments()[0] & 0xE000 == 0x2000,
+        match self {
+            Straight::Any => true,
+            Straight::Far => internets(remote.ip()),
             #[cfg(test)]
-            (Straight::None, _) => false,
+            Straight::None => false,
         }
+    }
+}
+
+/// An address of the open internet, not of a private network.
+fn internets(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(a) => !(a.is_private() || a.is_loopback() || a.is_link_local() || names::fake(&a)),
+        IpAddr::V6(a) => a.segments()[0] & 0xE000 == 0x2000,
+    }
+}
+
+/// Whether the way to `there` leads out of the network this computer is in. (Neighbours have
+/// addresses of the internet too, with IPv6.)
+fn outside(there: IpAddr) -> bool {
+    let there = there.to_canonical();
+    // Which address packets to there leave from. (Nothing is sent.)
+    let from = || {
+        let any: IpAddr = if there.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
+        let s = std::net::UdpSocket::bind((any, 0)).ok()?;
+        s.connect((there, 9)).ok()?;
+        Some(s.local_addr().ok()?.ip())
+    };
+    internets(there) && !from().is_some_and(|here| neighbours(here, there))
+}
+
+fn neighbours(a: IpAddr, b: IpAddr) -> bool {
+    match (a, b) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => a.octets()[..3] == b.octets()[..3],
+        (IpAddr::V6(a), IpAddr::V6(b)) => a.segments()[..4] == b.segments()[..4],
+        _ => false,
     }
 }
 
@@ -290,25 +319,38 @@ async fn look(ep: &Endpoint, c: &Connection, viewer: bool, net: JoinHandle<ports
     there.map(punch::keep).ok_or_else(|| how.into_inner().unwrap())
 }
 
-/// Whether the connection goes straight there, looked at all the time; closes it when that is over.
-fn watch(c: Connection) -> Arc<AtomicBool> {
-    let ok = Arc::new(AtomicBool::new(true));
-    let now = ok.clone();
+/// How a connection goes, looked at all the time (`watch`).
+struct Going {
+    /// Straight there.
+    ok: Arc<AtomicBool>,
+    /// Over the internet. It may turn out later that the two are in the same network, or no longer.
+    outside: Arc<AtomicBool>,
+}
+
+/// `there`: where it goes so far. Closes it when it no longer goes straight there.
+fn watch(c: Connection, there: SocketAddr) -> Going {
+    let mut at = there.ip();
+    let going = Going { ok: Arc::new(AtomicBool::new(true)), outside: Arc::new(AtomicBool::new(outside(at))) };
+    let (ok, out) = (going.ok.clone(), going.outside.clone());
     tokio::spawn(async move {
         let mut last = Instant::now();
         while c.close_reason().is_none() {
-            let there = straight(&c).is_some();
-            now.store(there, Relaxed);
-            if there {
+            let there = straight(&c);
+            ok.store(there.is_some(), Relaxed);
+            if let Some(there) = there {
                 last = Instant::now();
+                if at != there.ip() {
+                    at = there.ip();
+                    out.store(outside(at), Relaxed);
+                }
             } else if last.elapsed() > LOST {
                 c.close(1u32.into(), b"no straight way any more");
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        now.store(false, Relaxed);
+        ok.store(false, Relaxed);
     });
-    ok
+    going
 }
 
 async fn carry(mut tcp: TcpStream, tx: SendStream, rx: RecvStream) {
@@ -355,8 +397,8 @@ pub trait Inside: Send + Sync + 'static {
     /// Its TCP and its UDP port on this computer.
     fn ports(&self) -> (u16, u16);
     /// The connection from `local`, a port of this computer, that is about to be made is `viewer`'s,
-    /// until the value returned is dropped.
-    fn enters(&self, local: SocketAddr, viewer: SocketAddr) -> Box<dyn Any + Send>;
+    /// until the value returned is dropped. `outside`: whether it comes over the internet, at the time.
+    fn enters(&self, local: SocketAddr, viewer: SocketAddr, outside: Arc<AtomicBool>) -> Box<dyn Any + Send>;
     fn log(&self, line: &str);
 }
 
@@ -526,13 +568,13 @@ async fn let_in(ep: &Endpoint, i: Incoming, inside: &Arc<dyn Inside>) -> Result<
             return Ok(());
         }
     };
-    let ok = watch(c.clone());
+    let going = watch(c.clone(), viewer);
     let (tcp, media) = inside.ports();
-    let packets = (!files).then(|| tokio::spawn(packets_in(c.clone(), ok, media)));
+    let packets = (!files).then(|| tokio::spawn(packets_in(c.clone(), going.ok, media)));
     while let Ok((tx, rx)) = c.accept_bi().await {
         let s = TcpSocket::new_v4()?;
         s.bind(local())?;
-        let is_viewers = inside.enters(s.local_addr()?, viewer);
+        let is_viewers = inside.enters(s.local_addr()?, viewer, going.outside.clone());
         tokio::spawn(async move {
             if let Ok(s) = s.connect((Ipv4Addr::LOCALHOST, tcp).into()).await {
                 carry(s, tx, rx).await;
@@ -608,7 +650,7 @@ impl Way {
                 }
             };
             let Own { ep, used } = own;
-            let ok = watch(c.clone());
+            let ok = watch(c.clone(), there).ok;
             let l = TcpListener::bind(local()).await?;
             let s = udp()?;
             let way = Way { tcp: l.local_addr()?, udp: s.local_addr()?, there, took: t0.elapsed(), c: c.clone(), _end: end };
@@ -776,8 +818,8 @@ async fn connections(l: TcpListener, ep: &Endpoint, c: &Connection, to: Endpoint
 async fn for_files(ep: &Endpoint, to: EndpointAddr) -> Result<Connection> {
     let opts = ConnectOptions::new().with_transport_config(transport(FILES));
     let c = ep.connect_with_opts(to, FILES, opts).await.map_err(|e| anyhow!("{e:#}"))?.await?;
-    until_straight(&c, FIND).await.context("no straight way")?;
-    watch(c.clone());
+    let there = until_straight(&c, FIND).await.context("no straight way")?;
+    watch(c.clone(), there);
     Ok(c)
 }
 
@@ -828,7 +870,7 @@ mod tests {
             fn ports(&self) -> (u16, u16) {
                 panic!("let in over a relay")
             }
-            fn enters(&self, _: SocketAddr, _: SocketAddr) -> Box<dyn Any + Send> {
+            fn enters(&self, _: SocketAddr, _: SocketAddr, _: Arc<AtomicBool>) -> Box<dyn Any + Send> {
                 panic!("let in over a relay")
             }
             fn log(&self, line: &str) {
@@ -844,6 +886,20 @@ mod tests {
         println!("viewer: {why:#} after {:.1?}", t0.elapsed());
         assert_eq!(why.downcast_ref(), Some(&NoWay::NotStraight));
         std::thread::sleep(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn only_a_way_out_of_this_network_counts_as_outside() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        for here in ["127.0.0.1", "192.168.1.5", "10.1.2.3", "172.20.0.4", "169.254.3.3", "::1", "fe80::1", "fd00::1", "::ffff:192.168.1.5"] {
+            assert!(!outside(ip(here)), "{here}");
+        }
+        for there in ["203.0.113.7", "100.100.1.1", "2001:db8:1:2::7", "::ffff:203.0.113.7"] {
+            assert!(outside(ip(there)), "{there}");
+        }
+        // With IPv6, those in the same home share the first half.
+        assert!(neighbours(ip("2001:db8:1:2::5"), ip("2001:db8:1:2:aa::7")));
+        assert!(!neighbours(ip("2001:db8:1:2::5"), ip("2001:db8:1:3::7")) && !neighbours(ip("198.51.100.7"), ip("203.0.113.7")));
     }
 
     #[test]
@@ -957,7 +1013,8 @@ mod tests {
         fn ports(&self) -> (u16, u16) {
             (self.tcp.local_addr().unwrap().port(), self.udp.local_addr().unwrap().port())
         }
-        fn enters(&self, local: SocketAddr, viewer: SocketAddr) -> Box<dyn Any + Send> {
+        fn enters(&self, local: SocketAddr, viewer: SocketAddr, outside: Arc<AtomicBool>) -> Box<dyn Any + Send> {
+            assert!(!outside.load(Relaxed), "{viewer} is this computer");
             self.viewers.lock().unwrap().insert(local, viewer);
             Box::new(())
         }

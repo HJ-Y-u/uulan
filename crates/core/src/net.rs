@@ -1809,6 +1809,8 @@ struct UdpRx {
     /// When the last repair packet came. While the host sends them after its frames, a hole may fill
     /// without asking.
     fec_seen_us: u64,
+    /// And the frames since then.
+    fec_frames: u32,
     train: Option<Train>,
     /// The last sound packets (what follows their UDP header), for U_AUDIO_FEC.
     sound: VecDeque<(u32, Vec<u8>)>,
@@ -1891,6 +1893,7 @@ impl UdpRx {
             rtt_least: [0; 2],
             rtt_period: 0,
             fec_seen_us: 0,
+            fec_frames: 0,
             sound: VecDeque::new(),
             train: None,
             last_rx_us: 0,
@@ -1928,8 +1931,12 @@ impl UdpRx {
         }
     }
 
-    /// A link where the round trip is long because of the distance, not because it is full.
+    /// A link where the round trip is long because of the distance, not because it is full; or one over
+    /// the internet, however short it is there: the host knows, and sends repair packets with every frame.
     fn far(&self) -> bool {
+        if self.fec_seen_us != 0 && self.fec_frames < 30 {
+            return true;
+        }
         let least = self.rtt_least.iter().filter(|r| **r != 0).min();
         least.is_some_and(|r| *r > FAR_RTT_US)
     }
@@ -2333,7 +2340,7 @@ impl UdpRx {
         if !fits || (region && (key || !self.regions)) {
             return;
         }
-        self.fec_seen_us = now_us();
+        (self.fec_seen_us, self.fec_frames) = (now_us(), 0);
         if self.next.is_some_and(|n| fid < n) {
             return;
         }
@@ -2501,6 +2508,7 @@ impl UdpRx {
         }
         self.stats.record_frame_rx();
         self.last_delivered = id;
+        self.fec_frames = self.fec_frames.saturating_add(1);
         let f = Frame { id, key: a.key, region: a.region, data, capture_us, first_pkt_us, assembled_us, had_nack };
         if self.sink.is_none() {
             self.sink = self.sink_slot.take();
@@ -2924,9 +2932,25 @@ mod tests {
         }
         recv(&mut rx, &heartbeat(2));
         assert!(frames.try_recv().is_err());
-        assert_eq!(nacks(&host), vec![(2, vec![0, 1])]);
+        // (Twice, as always where the host sends repair packets.)
+        assert_eq!(nacks(&host), vec![(2, vec![0, 1]); 2]);
         recv(&mut rx, &fragment(2, 1, &data, MAX_PAYLOAD));
         assert_eq!(frames.try_recv().expect("one more is enough").data, data);
+    }
+
+    #[test]
+    fn far_as_long_as_the_host_sends_repair_packets() {
+        // (Over the internet, though the round trip is as short as on a LAN.)
+        let (mut rx, _host, frames) = streaming();
+        rx.note_rtt(4_000, now_us());
+        assert!(!rx.far());
+        with_repair(2, &[1; 3_000], 1).iter().for_each(|p| recv(&mut rx, p));
+        assert!(frames.try_recv().is_ok() && rx.far());
+        // The way leads through the LAN after all.
+        for fid in 3..40 {
+            recv(&mut rx, &video(fid, 0, 1, false));
+        }
+        assert!(!rx.far());
     }
 
     #[test]

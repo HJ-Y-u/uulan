@@ -32,11 +32,14 @@ pub struct HostInterval {
     pub send_errors: u32,
     /// Region updates were what went out (`stream::RegionRates::active`).
     pub regions: bool,
-    /// Bytes of video, and of repair packets for it.
+    /// Bytes of video, of repair packets for it, and of what was sent again.
     pub sent_bytes: u64,
     pub repair_bytes: u64,
+    pub resent_bytes: u64,
     /// The viewer takes repair packets: how many each frame gets on top of what the loss calls for.
     pub repairs: Option<f64>,
+    /// The viewer comes over the internet.
+    pub outside: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -114,7 +117,7 @@ fn repair_share(kbps: u32, fps: u32, loss: f64, rtt_us: u64, extra: f64) -> f64 
         let n = (packets * of).ceil().max(1.0) as usize;
         let blocks = uulan_core::fec::blocks(n);
         let k = n.div_ceil(blocks);
-        let rows = (uulan_core::fec::rows_for(k, loss, false, rtt_us) as f64 + extra).min(uulan_core::fec::most_rows(k) as f64);
+        let rows = (uulan_core::fec::rows_for(k, loss, false, rtt_us) as f64 + extra).min(uulan_core::fec::most_rows(k, loss) as f64);
         rows * blocks as f64 / (packets * of).max(1.0)
     };
     [0.6, 0.8, 1.0, 1.2, 1.4].map(share).iter().sum::<f64>() / 5.0
@@ -134,6 +137,8 @@ pub struct Adaptation {
     /// Repair packets for each of video, and whether the viewer takes any.
     repair_share: f64,
     repairs: Option<f64>,
+    /// And packets sent again.
+    resent_share: f64,
     /// What was sent in this tick and the last one (kbit/s).
     sent_kbps: [f64; 2],
     accum: OneSecMetrics,
@@ -154,6 +159,7 @@ impl Adaptation {
             far: None,
             far_mbps: 0,
             repair_share: 0.15,
+            resent_share: 0.0,
             repairs: Some(0.0),
             sent_kbps: [0.0; 2],
             accum: OneSecMetrics::default(),
@@ -180,7 +186,18 @@ impl Adaptation {
 
     /// The round trip and the loss (0..1) to a viewer far away.
     pub fn far(&self) -> Option<(u64, f64)> {
-        self.far.as_ref().map(|f| (f.rtt_us(), f.loss()))
+        self.far.as_ref().map(|f| (f.rtt_us().max(1), f.loss()))
+    }
+
+    /// Once after it began with far too much: what was sent till then is hardly there, and a picture of
+    /// the right size is there sooner than the rest of it.
+    pub fn starts_anew(&mut self) -> bool {
+        self.far.as_mut().is_some_and(|f| std::mem::take(&mut f.anew))
+    }
+
+    /// The bitrate for everything sent to it.
+    pub fn far_kbps(&self) -> u32 {
+        self.far.as_ref().map_or(0, |f| f.kbps())
     }
 
     /// Repair packets beyond what the loss calls for (`FarLink::pad`), and whether the link is full.
@@ -191,13 +208,13 @@ impl Adaptation {
     /// The bitrate the link has for the video, and with it the frame rate.
     fn far_rates(&mut self, now_us: u64) -> Option<RateChange> {
         let far = self.far.as_ref()?;
+        let video = |repair_share: f64| (far.kbps() as f64 / (1.0 + repair_share + self.resent_share)) as u32;
         if let Some(extra) = self.repairs {
-            let kbps = (far.kbps() as f64 / (1.0 + self.repair_share)) as u32;
+            let kbps = video(self.repair_share);
             let share = repair_share(kbps, self.ctrl.fps(), far.loss(), far.rtt_us(), extra);
             self.repair_share += (share - self.repair_share) * 0.2;
         }
-        let kbps = (far.kbps() as f64 / (1.0 + self.repair_share)) as u32;
-        self.ctrl.far_kbps(kbps, far.held_down(), now_us)
+        self.ctrl.far_kbps(video(self.repair_share), far.held_down(), now_us)
     }
 
     pub fn pace_mbps(&self) -> u32 {
@@ -207,14 +224,19 @@ impl Adaptation {
     /// The viewer's reports, for the distance and the bitrate over it.
     fn far_reports(&mut self, h: &HostInterval, deltas: &[TelemetryDelta], now_us: u64) -> Vec<Action> {
         let mut out = Vec::new();
+        // (Without what was sent again: the reports don't count that, so nobody knows how much of it arrived.)
         self.sent_kbps = [self.sent_kbps[1], (h.sent_bytes + h.repair_bytes) as f64 * 8.0 / 500.0];
+        // (Hardly any on most links: the repair packets are enough. Not of a still screen's few bytes.)
+        if h.sent_bytes > 5_000 {
+            self.resent_share += ((h.resent_bytes as f64 / h.sent_bytes as f64).min(0.5) - self.resent_share) * 0.2;
+        }
         self.repairs = h.repairs;
         if h.repairs.is_none() {
             self.repair_share = 0.0;
         }
         let was = self.pace_mbps();
         for d in deltas {
-            match self.distance.on_report(d.raw.rtt_min_us as u64, self.far.is_some()) {
+            match self.distance.on_report(d.raw.rtt_min_us as u64, self.far.is_some(), h.outside) {
                 Some(0) => {
                     self.far = None;
                     out.extend(self.ctrl.come_near(self.near_kbps, now_us).map(Action::Rate));

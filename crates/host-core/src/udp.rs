@@ -109,6 +109,8 @@ pub struct Stats {
     pub retx_deduped: AtomicU64,
     pub send_errors: AtomicU64,
     pub repair_bytes: AtomicU64,
+    /// Sent once more, each time counted.
+    pub resent_bytes: AtomicU64,
     pub cap_to_tx_sum_us: AtomicU64,
 }
 
@@ -121,6 +123,7 @@ pub struct IntervalStats {
     pub send_errors: u64,
     /// Repair packets (U_FEC).
     pub repair_bytes: u64,
+    pub resent_bytes: u64,
     /// Encoder done -> first packet out.
     pub send_queue: StageSummary,
     /// First packet -> last packet of a frame (pacing).
@@ -134,7 +137,7 @@ struct Samplers {
     send_queue: StageSampler,
     tx_pace: StageSampler,
     cap_to_tx: StageSampler,
-    base: [u64; 5],
+    base: [u64; 6],
 }
 
 pub struct Udp {
@@ -154,6 +157,7 @@ pub struct Udp {
     loss_ppm: AtomicU64,
     pad_ppm: AtomicU64,
     full: AtomicBool,
+    far_kbps: AtomicU64,
     /// `Sender::extra_rows`.
     extra_ppm: AtomicU64,
     /// It takes sound as Opus (CAP_OPUS), and what packs it while the viewer is far away.
@@ -223,6 +227,7 @@ impl Udp {
             loss_ppm: AtomicU64::new(0),
             pad_ppm: AtomicU64::new(0),
             full: AtomicBool::new(false),
+            far_kbps: AtomicU64::new(0),
             extra_ppm: AtomicU64::new(0),
             opus: AtomicBool::new(false),
             encoder: Mutex::new(None),
@@ -283,7 +288,7 @@ impl Udp {
         }
         self.small.store(false, Relaxed);
         self.fec.store(false, Relaxed);
-        self.set_far(0, 0.0, 0.0, false);
+        self.set_far(0, 0.0, 0.0, false, 0);
         self.rtt_us.store(0, Relaxed);
         self.reset_queues();
     }
@@ -310,7 +315,10 @@ impl Udp {
     /// The viewer is this round trip away and loses `loss` (0..1) of the packets; 0: it is close, and
     /// asking again for what was lost is quick. `pad`: repair packets on top of what that calls for, for
     /// each packet of the picture; `full`: none but those, the link can't carry what it gets.
-    pub(crate) fn set_far(&self, rtt_us: u64, loss: f64, pad: f64, full: bool) {
+    ///
+    /// `kbps`: the bitrate, for how much of it goes to sending things again.
+    pub(crate) fn set_far(&self, rtt_us: u64, loss: f64, pad: f64, full: bool, kbps: u32) {
+        self.far_kbps.store(kbps as u64, Relaxed);
         self.full.store(full, Relaxed);
         self.pad_ppm.store((pad * 1e6) as u64, Relaxed);
         self.far_rtt_us.store(rtt_us, Relaxed);
@@ -361,6 +369,7 @@ impl Udp {
             self.stats.retransmits.load(Relaxed),
             self.stats.send_errors.load(Relaxed),
             self.stats.repair_bytes.load(Relaxed),
+            self.stats.resent_bytes.load(Relaxed),
         ];
         let d: Vec<u64> = now.iter().zip(s.base.iter()).map(|(a, b)| a.wrapping_sub(*b)).collect();
         s.base = now;
@@ -370,6 +379,7 @@ impl Udp {
             retransmits: d[2],
             send_errors: d[3],
             repair_bytes: d[4],
+            resent_bytes: d[5],
             send_queue: s.send_queue.take(),
             tx_pace: s.tx_pace.take(),
             cap_to_tx: s.cap_to_tx.take(),
@@ -677,6 +687,8 @@ struct Sender {
     /// Repair packets per block beyond what the loss calls for: more while the viewer has to ask for
     /// packets all the same (they get lost in bunches).
     extra_rows: f64,
+    /// Bytes that may be sent again now (`may_resend`), and when that was.
+    resend: (f64, u64),
     /// Of the padding (`Udp::set_far`), what didn't make a whole row yet.
     pad: f64,
     /// Waits for the viewer's address, and for the first frame to go out before it.
@@ -697,6 +709,7 @@ impl Sender {
             order: VecDeque::new(),
             sound: VecDeque::new(),
             extra_rows: 0.0,
+            resend: (0.0, 0),
             pad: 0.0,
             train: None,
             last_frame_id: 0,
@@ -813,6 +826,19 @@ impl Sender {
         len
     }
 
+    /// Whether `bytes` more may be sent again: half the bitrate at most, and no more at once than a fifth
+    /// of a second of it. A full link loses that too. (The viewer asks again.)
+    fn may_resend(&mut self, bytes: usize) -> bool {
+        let per_us = self.udp.far_kbps.load(Relaxed) as f64 / 8_000.0;
+        if self.udp.far_rtt_us.load(Relaxed) == 0 || per_us == 0.0 {
+            return true;
+        }
+        let (now, most) = (now_us(), (per_us * 200_000.0).max(20_000.0));
+        let (left, then) = self.resend;
+        self.resend = ((left + now.saturating_sub(then) as f64 * per_us * 0.5).min(most), now);
+        self.resend.0 >= bytes as f64
+    }
+
     /// The repair packets of a frame just sent.
     fn send_repair(&mut self, e: &Entry, to: &Target) {
         let blocks = uulan_core::fec::blocks(e.count);
@@ -821,7 +847,7 @@ impl Sender {
         let key = e.flags & VIDEO_F_KEY != 0;
         let mut rows = uulan_core::fec::rows_for(k, loss, key, self.udp.far_rtt_us.load(Relaxed));
         if !self.udp.full.load(Relaxed) {
-            rows = (rows + self.extra_rows.round() as usize).min(uulan_core::fec::most_rows(k));
+            rows = (rows + self.extra_rows.round() as usize).min(uulan_core::fec::most_rows(k, loss));
         }
         self.pad = (self.pad + k as f64 * self.udp.pad_ppm.load(Relaxed) as f64 / 1e6).min(8.0);
         let rows = (rows + self.pad as usize).min(k.max(2)).min(uulan_core::fec::MAX_ROWS);
@@ -915,6 +941,7 @@ impl Sender {
         }
         let mut retrans = 0u64;
         let mut deduped = 0u64;
+        let mut bytes = 0usize;
         let now = now_us();
         let dedupe = self.udp.rtt_us.load(Relaxed).clamp(RTX_DEDUPE_US, RTX_DEDUPE_MAX_US);
         let fresh = |e: &Entry, i: usize, deduped: &mut u64| {
@@ -940,11 +967,15 @@ impl Sender {
             }
             if idx.is_empty() {
                 for i in 0..limit {
+                    if !self.may_resend(e.unit) {
+                        break;
+                    }
                     if !fresh(&e, i, &mut deduped) {
                         continue;
                     }
                     let len = self.send_fragment(&e, i, &to);
-                    retrans += 1;
+                    (retrans, bytes) = (retrans + 1, bytes + len);
+                    self.resend.0 -= len as f64;
                     self.charge(len + 42, limit > 4);
                 }
             } else {
@@ -956,9 +987,13 @@ impl Sender {
                 }
                 let mut again = Vec::new();
                 for i in idx {
+                    if !self.may_resend(e.unit) {
+                        break;
+                    }
                     if (i as usize) < limit && fresh(&e, i as usize, &mut deduped) {
                         let len = self.send_fragment(&e, i as usize, &to);
-                        retrans += 1;
+                        (retrans, bytes) = (retrans + 1, bytes + len);
+                        self.resend.0 -= len as f64;
                         self.charge(len + 42, pace);
                         if twice {
                             again.push(i as usize);
@@ -966,13 +1001,19 @@ impl Sender {
                     }
                 }
                 for i in again {
+                    if !self.may_resend(e.unit) {
+                        break;
+                    }
                     let len = self.send_fragment(&e, i, &to);
+                    bytes += len;
+                    self.resend.0 -= len as f64;
                     self.charge(len + 42, false);
                 }
             }
         }
         if retrans > 0 {
             self.udp.stats.retransmits.fetch_add(retrans, Relaxed);
+            self.udp.stats.resent_bytes.fetch_add(bytes as u64, Relaxed);
         }
         if deduped > 0 {
             self.udp.stats.retx_deduped.fetch_add(deduped, Relaxed);
@@ -1006,6 +1047,11 @@ impl Sender {
             sent_us: tx_start,
             rtx_at: vec![Cell::new(0); count],
         });
+        if e.flags & VIDEO_F_KEY != 0 && self.udp.full.load(Relaxed) {
+            // The picture goes on from here: over a full link nothing from before is sent again.
+            self.history.clear();
+            self.order.clear();
+        }
         // In the history before packet 0, so mid-frame NACKs for sent fragments are served.
         self.history.insert(e.frame_id, e.clone());
         self.order.push_back(e.frame_id);
@@ -1164,7 +1210,7 @@ mod tests {
                 }
             }
         };
-        udp.set_far(50_000, 0.01, 0.0, false);
+        udp.set_far(50_000, 0.01, 0.0, false, 8_000);
         udp.send_audio(&[7; 512], 2, 48_000, 0, TOKEN);
         assert_eq!(next(), (2, 256, 0, 8 + AUDIO_HEADER + 1024), "an older viewer");
         udp.set_opus(true);
@@ -1176,10 +1222,38 @@ mod tests {
             assert!(ch == 2 | AUDIO_OPUS && frames == 240 && n < 450, "{ch} {frames} {n}");
             assert!(us.abs_diff(1_000_000 + i * 5_000) < 10, "packet {i} at {us}");
         }
-        udp.set_far(0, 0.0, 0.0, false);
+        udp.set_far(0, 0.0, 0.0, false, 0);
         udp.send_audio(&[7; 512], 2, 48_000, 2_000_000, TOKEN);
         assert_eq!(next(), (2, 256, 2_000_000, 8 + AUDIO_HEADER + 1024), "close again");
         udp.close();
+    }
+
+    /// A frame that got lost whole over a narrow far link: not all of it at once on top of the picture.
+    #[test]
+    fn resending_leaves_room_for_the_picture() {
+        let resent = |kbps: u32| {
+            let (udp, viewer) = session();
+            hello(&udp, &viewer);
+            udp.set_far(if kbps > 0 { 50_000 } else { 0 }, 0.01, 0.0, false, kbps);
+            viewer.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
+            // Those that arrive within 200 ms.
+            let count = || {
+                let (end, mut n, mut buf) = (Instant::now() + Duration::from_millis(200), 0, [0u8; 2048]);
+                while Instant::now() < end {
+                    n += (viewer.recv(&mut buf).is_ok() && buf[2] == U_VIDEO) as usize;
+                }
+                n
+            };
+            udp.send_frame(vec![1; 73 * MAX_PAYLOAD], VIDEO_F_KEY, now_us(), 0, 1, TOKEN);
+            assert_eq!(count(), 73);
+            send(&viewer, U_NACK, &[1, 0, 0, 0, 0, 0, 0, 0]);
+            let n = count();
+            udp.close();
+            n
+        };
+        assert_eq!([resent(0), resent(20_000)], [73, 73], "close by, and where there is room");
+        let few = resent(500);
+        assert!((10..25).contains(&few), "{few}");
     }
 
     /// A viewer on a full link asks for the same fragment again and again before the first copy

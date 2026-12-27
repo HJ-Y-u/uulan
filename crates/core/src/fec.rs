@@ -118,10 +118,11 @@ pub fn recover(data: &mut [u8], unit: usize, have: &[bool], blocks: usize, b: us
     true
 }
 
-/// The most that repairing may take: half as much as the picture. Where that isn't enough, more of it
-/// would only leave less for the picture.
-pub fn most_rows(k: usize) -> usize {
-    k.div_ceil(2).clamp(1, MAX_ROWS)
+/// The most that repairing may take: half as much as the picture, and three quarters on a link that
+/// loses really many. Where that isn't enough, more of it would only leave less for the picture.
+pub fn most_rows(k: usize, loss: f64) -> usize {
+    let most = if loss > 0.08 { (3 * k).div_ceil(4) } else { k.div_ceil(2) };
+    most.clamp(1, MAX_ROWS)
 }
 
 /// How much a round trip for a lost packet hurts, next to one of 50 ms.
@@ -136,7 +137,7 @@ pub fn rows_for(k: usize, loss: f64, key: bool, rtt_us: u64) -> usize {
     // Losses come in bunches, and the measure lags behind.
     let p = (loss * 1.5).clamp(0.005, 0.25);
     let enough = 1.0 - (0.01 / trips(rtt_us).powi(2)).min(if key { 0.001 } else { 0.01 });
-    let most = most_rows(k);
+    let most = most_rows(k, loss);
     (1..most).find(|&rows| {
         let n = (k + rows) as f64;
         // P(at most `rows` of n lost)
@@ -214,7 +215,7 @@ mod tests {
     fn more_loss_more_repair_packets() {
         assert_eq!([1, 2, 14, 60].map(|k| rows_for(k, 0.0, false, 50_000)), [1, 1, 1, 2]);
         let at = |loss| rows_for(14, loss, false, 50_000);
-        assert!(at(0.01) == 2 && (2..=3).contains(&at(0.03)) && at(0.05) > at(0.02) && at(0.3) == 7, "{:?}", [0.01, 0.02, 0.03, 0.05].map(at));
+        assert!(at(0.01) == 2 && (2..=3).contains(&at(0.03)) && at(0.05) > at(0.02) && at(0.08) <= 7 && at(0.3) == 11, "{:?}", [0.01, 0.02, 0.03, 0.05].map(at));
         assert!(rows_for(100, 0.02, true, 0) > rows_for(100, 0.02, false, 0));
         assert!(rows_for(20, 0.02, false, 200_000) > rows_for(20, 0.02, false, 60_000));
     }

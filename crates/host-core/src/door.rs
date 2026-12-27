@@ -1,11 +1,12 @@
 //! 外网直连, the host's side: viewers from other networks come in through a door (crates/p2p), each of
 //! their connections as one from this computer, to be treated as from the open internet.
 
-use crate::server::{Server, Through};
+use crate::server::{Behind, Server, Through};
 use crate::{log, udp::Udp};
 use anyhow::{Context, Result};
 use std::any::Any;
 use std::net::SocketAddr;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, Weak};
 use uulan_core::code::Code;
 use uulan_core::known::DoorAt;
@@ -32,8 +33,8 @@ impl uulan_p2p::Inside for Inside {
         (self.port, self.udp.upgrade().map_or(0, |u| u.port))
     }
 
-    fn enters(&self, local: SocketAddr, viewer: SocketAddr) -> Box<dyn Any + Send> {
-        Box::new(self.server.upgrade().map(|s| s.tunnel_through(local, viewer, Through::Door)))
+    fn enters(&self, local: SocketAddr, at: SocketAddr, outside: Arc<AtomicBool>) -> Box<dyn Any + Send> {
+        Box::new(self.server.upgrade().map(|s| s.tunnel_through(local, Behind { at, how: Through::Door, outside })))
     }
 
     fn log(&self, line: &str) {

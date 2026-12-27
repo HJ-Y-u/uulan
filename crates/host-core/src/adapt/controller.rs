@@ -200,7 +200,7 @@ impl AdaptiveController {
     pub fn go_far(&mut self, kbps: u32) {
         self.far = Some(false);
         self.plan = Some(FramePlan::new(self.size, self.hevc, &self.ladder));
-        self.floor_kbps = self.floor_kbps.min(1_000);
+        self.floor_kbps = self.floor_kbps.min(super::far::LEAST_VIDEO_KBPS);
         self.probe = None;
         self.reset_streaks();
         self.net_cap_kbps = kbps.clamp(self.floor_kbps, self.ceiling_kbps);

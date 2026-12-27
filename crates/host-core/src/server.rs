@@ -9,7 +9,7 @@ use crate::udp::Udp;
 use crate::{log, reason};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
-use std::net::{SocketAddr, TcpListener, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -36,6 +36,8 @@ pub struct Options {
     pub telemetry_log: Option<std::path::PathBuf>,
     /// The file that keeps where each second screen was on this computer's desktop (None: not kept).
     pub second_screens: Option<std::path::PathBuf>,
+    /// As if every viewer came over the internet (tests).
+    pub outside: bool,
 }
 
 impl Default for Options {
@@ -49,6 +51,7 @@ impl Default for Options {
             discovery: true,
             telemetry_log: None,
             second_screens: None,
+            outside: false,
         }
     }
 }
@@ -88,6 +91,20 @@ pub(crate) enum Through {
     Door,
 }
 
+/// The viewer at the other end of a tunnel.
+#[derive(Clone)]
+pub(crate) struct Behind {
+    pub at: SocketAddr,
+    pub how: Through,
+    /// It comes over the internet, at the time.
+    pub outside: Arc<AtomicBool>,
+}
+
+/// An address of the open internet.
+pub(crate) fn is_public(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(ip) if uulan_core::discovery::is_public(ip))
+}
+
 pub struct Server {
     pub opts: Options,
     pub host: Arc<dyn Host>,
@@ -100,8 +117,8 @@ pub struct Server {
     off_reason: Mutex<String>,
     current: Mutex<Option<Arc<Session>>>,
     /// Viewers that come through a tunnel on this computer (`tunnel`): the tunnel's end of the
-    /// connection, and where the viewer is.
-    tunnels: Mutex<HashMap<SocketAddr, (SocketAddr, Through)>>,
+    /// connection, and who it is.
+    tunnels: Mutex<HashMap<SocketAddr, Behind>>,
     pub(crate) doorway: crate::door::Doorway,
     /// Whether the newest session has let go of everything.
     last: Mutex<Option<Arc<Over>>>,
@@ -186,17 +203,18 @@ impl Server {
     /// Connections from `local`, a port of this computer, are really `viewer`'s: a web page, which can't
     /// open them itself (the web gateway, crates/web). Until the value returned is dropped.
     pub fn tunnel(self: &Arc<Self>, local: SocketAddr, viewer: SocketAddr) -> Tunnel {
-        self.tunnel_through(local, viewer, Through::Web)
+        let outside = Arc::new(AtomicBool::new(is_public(viewer.ip())));
+        self.tunnel_through(local, Behind { at: viewer, how: Through::Web, outside })
     }
 
-    pub(crate) fn tunnel_through(self: &Arc<Self>, local: SocketAddr, viewer: SocketAddr, how: Through) -> Tunnel {
-        self.tunnels.lock().unwrap().insert(local, (viewer, how));
+    pub(crate) fn tunnel_through(self: &Arc<Self>, local: SocketAddr, viewer: Behind) -> Tunnel {
+        self.tunnels.lock().unwrap().insert(local, viewer);
         Tunnel { server: self.clone(), local }
     }
 
     /// The viewer behind a connection from `peer`, if that is a tunnel.
-    pub(crate) fn behind(&self, peer: SocketAddr) -> Option<(SocketAddr, Through)> {
-        self.tunnels.lock().unwrap().get(&peer).copied()
+    pub(crate) fn behind(&self, peer: SocketAddr) -> Option<Behind> {
+        self.tunnels.lock().unwrap().get(&peer).cloned()
     }
 
     pub(crate) fn current(&self) -> Option<Arc<Session>> {

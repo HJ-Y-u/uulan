@@ -11,7 +11,7 @@ use crate::platform::*;
 use crate::privacy::PrivacyCtl;
 use crate::regions::pace::Motion;
 use crate::second_screen::SecondScreen;
-use crate::server::{Server, Status, Through};
+use crate::server::{is_public, Server, Status, Through};
 use crate::stream::{effective_kbps, hidden_kbps, sharp_pointer_scale, window_size, Geometry, RegionRates};
 use crate::telemetry::{TelemetryDelta, TelemetryInbox};
 use crate::telemetry_log::{self, TelemetryLog};
@@ -89,6 +89,7 @@ pub struct SessionLink {
     hello_sent: AtomicBool,
     stopped: AtomicBool,
     last_keyframe_us: AtomicU64,
+    keyframe_gap_us: AtomicU64,
     video: Mutex<Option<Arc<dyn Video>>>,
     cursor_scale: AtomicU32,
     /// The viewer wants the pointer in full detail: the display's width in its pixels (else 0).
@@ -115,6 +116,7 @@ impl SessionLink {
             hello_sent: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             last_keyframe_us: AtomicU64::new(0),
+            keyframe_gap_us: AtomicU64::new(0),
             video: Mutex::new(None),
             cursor_scale: AtomicU32::new(1f32.to_bits()),
             sharp_pointer: AtomicBool::new(false),
@@ -159,11 +161,11 @@ impl SessionLink {
     }
 
     /// A keyframe for the viewer; at most one forced keyframe per 400 ms (they are large, and
-    /// on a lossy link back-to-back ones pile up and make the loss worse).
+    /// on a lossy link back-to-back ones pile up and make the loss worse); fewer over a full link.
     pub fn request_keyframe(&self) {
         let now = now_us();
         let last = self.last_keyframe_us.load(Relaxed);
-        if last != 0 && now.saturating_sub(last) < 400_000 {
+        if last != 0 && now.saturating_sub(last) < self.keyframe_gap_us.load(Relaxed).max(400_000) {
             return;
         }
         self.last_keyframe_us.store(now, Relaxed);
@@ -281,6 +283,8 @@ impl SessionLink {
 pub struct Session {
     pub link: Arc<SessionLink>,
     pub(crate) ip: Ipv4Addr,
+    /// Its viewer comes over the internet, at the time.
+    outside: Arc<AtomicBool>,
     /// An encrypted session's.
     keys: Option<Keys>,
     /// The file connections it has had (each FILE_HELLO is good for one).
@@ -772,14 +776,15 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream, waiting: crate::server
     let Ok(peer) = stream.peer_addr() else { return };
     let IpAddr::V4(ip) = peer.ip() else { return };
     let _ = stream.set_nodelay(true);
-    let (behind, through) = server.behind(peer).unzip();
+    let behind = server.behind(peer);
+    let through = behind.as_ref().map(|b| b.how);
     let door = through == Some(Through::Door);
     // Whom it is for: in the log and to the person at the host.
-    let viewer = match behind {
-        Some(v) => format!("{}（{}）", v.ip(), if door { "外网直连" } else { "网页" }),
+    let viewer = match &behind {
+        Some(v) => format!("{}（{}）", v.at.ip(), if door { "外网直连" } else { "网页" }),
         None => ip.to_string(),
     };
-    log(format!("TCP connection from {peer}{}", behind.map(|v| format!(", {} at {v}", if door { "through the door, a viewer" } else { "a web page" })).unwrap_or_default()));
+    log(format!("TCP connection from {peer}{}", behind.as_ref().map(|v| format!(", {} at {}", if door { "through the door, a viewer" } else { "a web page" }, v.at)).unwrap_or_default()));
     let Ok(rd) = stream.try_clone() else { return };
     let mut rd = MsgIn::new(rd, None);
     let _ = rd.sock().set_read_timeout(Some(Duration::from_secs(10)));
@@ -797,8 +802,10 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream, waiting: crate::server
     let refuse = |status: u8, why: &str| {
         let _ = out.lock().unwrap().send(T_HELLO_ACK, &hello::refusal(status, why));
     };
-    let from = behind.map_or(peer.ip(), |v| v.ip());
-    let public = door || matches!(from, IpAddr::V4(ip) if uulan_core::discovery::is_public(ip));
+    let at = behind.as_ref().map(|v| v.at);
+    let from = at.unwrap_or(peer).ip();
+    let public = door || is_public(from);
+    let outside = behind.map_or_else(|| Arc::new(AtomicBool::new(public || server.opts.outside)), |v| v.outside);
     if ty == T_HELLO && public && through != Some(Through::Web) {
         log("not encrypted, from the open internet: rejected");
         return refuse(2, &reason::not_encrypted(who));
@@ -868,10 +875,11 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream, waiting: crate::server
     let telemetry = granted & F_TELEMETRY != 0;
     let cursor_in_video = granted & F_CURSOR_IN_VIDEO != 0;
     let token = random_token();
-    let link = SessionLink::new(out.clone(), token, behind);
+    let link = SessionLink::new(out.clone(), token, at);
     let session = Arc::new(Session {
         link: link.clone(),
         ip,
+        outside: outside.clone(),
         keys: keys.clone(),
         file_hellos: Mutex::default(),
         host: host.clone(),
@@ -973,7 +981,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream, waiting: crate::server
     let req_fps = hello.fps;
     let stream = hello.grant_stream(host.caps());
     // (It has the viewer's part of the password exchange in it, a few ms on a phone.)
-    let far_rtt = Some(first_rtt).filter(|rtt| *rtt > FAR_RTT_US + 5_000);
+    let far_rtt = Some(first_rtt).filter(|rtt| outside.load(Relaxed) || *rtt > FAR_RTT_US + 5_000);
     let controller = move |base: (u32, u32), now: u64| {
         let mut c = AdaptiveController::new(base.0, base.1, req_fps, fps, kbps, now);
         if far_rtt.is_some() {
@@ -1026,8 +1034,8 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream, waiting: crate::server
     adapt.first_rtt(first_rtt);
     if let Some(rtt) = far_rtt {
         adapt.go_far(rtt, now_us());
-        server.udp.set_far(rtt, 0.01, 0.0, false);
-        log(format!("the viewer is far away: {} ms", rtt / 1000));
+        server.udp.set_far(rtt.max(1), 0.01, 0.0, false, crate::adapt::far::START_KBPS);
+        log(format!("the viewer is {}: {} ms", if outside.load(Relaxed) { "on the internet" } else { "far away" }, rtt / 1000));
     }
     if door {
         // (The viewer asks for them too, but the first frame shouldn't be lost over it.)
@@ -1536,7 +1544,9 @@ impl Control {
             regions: self.regions.active(),
             sent_bytes: u.bytes,
             repair_bytes: u.repair_bytes,
+            resent_bytes: u.resent_bytes,
             repairs: s.udp.sends_repair().then(|| s.udp.extra_rows()),
+            outside: s.outside.load(Relaxed),
         };
         if other_rate {
             (host.cap_frames, host.enc_superseded, host.enc_queue) = (v.encoded, 0, Default::default());
@@ -1597,8 +1607,14 @@ impl Control {
         }
         let (rtt, loss) = self.adapt.far().unwrap_or_default();
         let (pad, full) = self.adapt.pad();
-        s.udp.set_far(rtt, loss, pad, full);
+        s.udp.set_far(rtt, loss, pad, full, self.adapt.far_kbps());
+        // (The last one may well be on its way still.)
+        s.link.keyframe_gap_us.store(if full { 600_000 + rtt } else { 0 }, Relaxed);
         self.retarget(reason);
+        if self.adapt.starts_anew() {
+            s.link.last_keyframe_us.store(0, Relaxed);
+            s.link.request_keyframe();
+        }
         self.try_resize("window");
         if let Some(t) = &self.tlog {
             t.event("interval", self.interval_json(&v, &u, &deltas));

@@ -14,13 +14,16 @@
 //! - Full shows in the round trip: packets that queue take longer than the least it took lately, and
 //!   than it varies on this link anyway (mobile data: by 10 ms and more). Then the bitrate goes to what arrived meanwhile, and a bit below for the queue to empty.
 //! - Loss alone counts only when it is far more than this link usually has: it is repaired
-//!   (`uulan_core::fec`), and slowing down doesn't make it less.
+//!   (`uulan_core::fec`), and slowing down doesn't make it less. Where a cut shows just that, the
+//!   bitrate goes back up ([`FarLink::for_nothing`]).
 
 use std::collections::VecDeque;
 use uulan_core::proto::FAR_RTT_US;
 
 pub const START_KBPS: u32 = 8_000;
-const FLOOR_KBPS: u32 = 1_000;
+const FLOOR_KBPS: u32 = 500;
+/// Of that for the picture, at the least.
+pub const LEAST_VIDEO_KBPS: u32 = 300;
 /// The least round trip is looked for this far back: a path can change.
 const WINDOW_US: u64 = 30_000_000;
 /// Packets are sent this much faster than the bitrate: a frame shouldn't take its whole interval, but
@@ -127,15 +130,32 @@ pub struct FarLink {
     /// What a train last raised the bitrate to, and when; and trains in a row that got less through.
     raised: (f64, u64),
     less: u32,
+    /// The first cut was a guess: a train is to say what the link carries.
+    unsure: bool,
+    /// It was a big one (`Adaptation::starts_anew`).
+    pub anew: bool,
+    /// The share of packets lost lately; and the last cut because of loss alone.
+    lately: f64,
+    loss_cut: Option<LossCut>,
+}
+
+/// A cut because packets got lost, though none queued.
+#[derive(Debug)]
+struct LossCut {
+    at: u64,
+    kbps: f64,
+    /// The share lost before; what was sent since, and lost of that.
+    share: f64,
+    since: (u32, u32),
 }
 
 impl FarLink {
-    /// `rtt_us`: as far as known.
+    /// `rtt_us`: as far as known, 0 = not at all.
     pub fn new(max_kbps: u32, rtt_us: u64, now_us: u64) -> FarLink {
         FarLink {
             max_kbps: max_kbps.max(FLOOR_KBPS),
             kbps: START_KBPS.min(max_kbps).max(FLOOR_KBPS) as f64,
-            rtts: VecDeque::from([(now_us, rtt_us)]),
+            rtts: (rtt_us > 0).then_some((now_us, rtt_us)).into_iter().collect(),
             queue_us: 0,
             noise_us: 0.0,
             spread_us: 0.0,
@@ -165,6 +185,10 @@ impl FarLink {
             train_every_us: PROBE_EVERY_US,
             raised: (0.0, 0),
             less: 0,
+            unsure: false,
+            anew: false,
+            lately: 0.0,
+            loss_cut: None,
         }
     }
 
@@ -216,7 +240,7 @@ impl FarLink {
         if self.train.is_some_and(|(_, _, at)| now_us.saturating_sub(at) < 2 * self.rtt_us() + 1_000_000) {
             return None;
         }
-        let wanted = self.starting || !self.used;
+        let wanted = self.starting || !self.used || self.unsure;
         if !wanted || self.in_vain > 0 || self.queue_us > 15_000 || now_us < self.next_train_us {
             return None;
         }
@@ -230,6 +254,7 @@ impl FarLink {
 
     pub fn on_train(&mut self, t: &Train, now_us: u64) {
         let Some((_, aim, _)) = self.train.take_if(|(id, _, _)| *id == t.id) else { return };
+        self.unsure = false;
         let sent = (aim * PROBE_PACE).min(PROBE_MAX_KBPS);
         let got = t.bytes as f64 * 8_000.0 / t.span_us.max(1) as f64;
         // Many lost say nothing, unless the rest came much slower too: more than a narrow link holds.
@@ -324,6 +349,14 @@ impl FarLink {
         let much = busy && r.expected >= 50 && share > (2.0 * self.usual_loss + 0.05).max(0.1);
         self.much_loss = if much { self.much_loss + 1 } else { 0 };
         let filling = queue > (base / 8).clamp(7_500, 20_000);
+        if r.expected >= 20 {
+            self.lately += (share - self.lately) * 0.4;
+        }
+        self.loss_cut.take_if(|c| full || now_us - c.at > 12_000_000);
+        // (Reports of before are still coming in.)
+        if let Some(c) = self.loss_cut.as_mut().filter(|c| now_us - c.at > base + 500_000) {
+            c.since = (c.since.0 + r.expected, c.since.1 + r.missing.min(r.expected));
+        }
         // What a full link drops isn't to be repaired: that would fill it even more.
         if r.expected >= 20 && !filling && last < 40_000 {
             // Up quickly, down slowly: too much repair costs little, too little a round trip.
@@ -349,13 +382,19 @@ impl FarLink {
             (self.next_cut_us, self.tried) = (self.next_cut_us.max(now_us + base + 700_000), true);
         }
 
-        if full || self.much_loss >= 2 {
+        // (It began with more than the link carries by far: every moment longer only fills it up.)
+        if full || self.much_loss >= 2 || self.much_loss > 0 && self.starting && share > 0.5 {
             // Emptying already: it only takes time. And with little on its way, one report is no proof.
             let emptying = full && last.saturating_sub(queue) > (last / 5).max(5_000);
             // (No try did that, the link got narrower.)
             let narrower = self.tried && share > 0.25;
             if (now_us >= self.next_cut_us || narrower) && !emptying && (busy || last >= queue / 2) {
-                self.cut(r, share, last, base, now_us);
+                if full {
+                    self.cut(r, share, last, base, now_us);
+                } else if !self.for_nothing(now_us) {
+                    self.loss_cut = Some(LossCut { at: now_us, kbps: self.kbps, share: self.lately, since: (0, 0) });
+                    self.cut(r, share, last, base, now_us);
+                }
             }
             return;
         }
@@ -434,6 +473,21 @@ impl FarLink {
         self.hold_us = (self.hold_us * 2).min(HOLD_MAX_US);
     }
 
+    /// Whether as much gets lost as before the last cut for that: then the link loses it anyway, and
+    /// the bitrate is what it was.
+    fn for_nothing(&mut self, now_us: u64) -> bool {
+        let same = |c: &mut LossCut| c.since.0 >= 100 && c.since.1 as f64 > c.since.0 as f64 * c.share * 0.6;
+        let Some(c) = self.loss_cut.take_if(same) else { return false };
+        let share = (c.since.1 as f64 / c.since.0 as f64).min(0.25);
+        (self.usual_loss, self.loss) = (self.usual_loss.max(share), self.loss.max(share));
+        self.kbps = self.kbps.max(c.kbps * 0.95);
+        self.full_at = self.full_at.max(self.kbps / SETTLE);
+        (self.in_vain, self.much_loss, self.settling) = (0, 0, false);
+        self.next_cut_us = now_us + self.rtt_us() + 700_000;
+        self.next_raise_us = self.next_cut_us;
+        true
+    }
+
     /// The link is full. `last`: the queue at the report before.
     fn cut(&mut self, r: &Report, share: f64, last: u64, base: u64, now_us: u64) {
         let queue = self.queue_us;
@@ -451,13 +505,23 @@ impl FarLink {
         let arrived = r.sent_kbps as f64 * (1.0 - share) / (1.0 + queue.saturating_sub(last) as f64 / 1e6);
         // (Many lost: that was all it carries, though pictures were held back meanwhile.)
         let filled = r.sent_kbps as f64 > self.kbps * 0.7 || share > 0.15;
-        let least = self.kbps * if self.in_vain == 0 { 0.5 } else { 0.6 };
+        // (All at once only while nothing is known: later on it may be a moment without a network.)
+        let least = match (self.in_vain, share > 0.4) {
+            (_, true) if self.starting => 0.1,
+            (0, _) => 0.5,
+            (_, true) => 0.3,
+            _ => 0.6,
+        };
+        let least = self.kbps * least;
         let fits = if filled { arrived.clamp(least, self.kbps) } else { self.kbps * 0.85 };
         if self.in_vain == 0 {
             self.full_at = fits;
             (self.trying, self.went_well, self.again, self.tried) = (None, 0, false, false);
             if self.starting {
                 self.carried = fits;
+                self.unsure = true;
+                self.anew = share > 0.4;
+                self.next_train_us = now_us + base + 700_000;
             }
             // (With many lost that is only a rough guess, and rather too little.)
             (self.hold_until_us, self.hold_us) = (now_us + if share > 0.15 { HOLD_US / 2 } else { HOLD_US }, HOLD_US);
@@ -473,13 +537,14 @@ impl FarLink {
             (self.next_train_us, self.raised) = (now_us + PROBE_FOOLED_US, (0.0, 0));
         }
         // (What was lost before the first cut is still sent again.)
-        self.next_cut_us = now_us + base + if self.in_vain == 1 { 1_100_000 } else { 700_000 };
+        self.next_cut_us = now_us + base + if self.in_vain == 1 && !self.anew { 1_100_000 } else { 700_000 };
         self.next_raise_us = now_us + base + 1_200_000;
     }
 }
 
-/// Whether the viewer is far away, from the least round trip of each report: far when all of the first
-/// 3 s were long, close again with the first short one (then only the link was full).
+/// Whether the viewer is far away. Always when it comes over the internet: however short the round trip
+/// is there, the link isn't one's own. Otherwise (a VPN) by the least round trip of each report: far when
+/// all of the first 3 s were long, close again with the first short one (then only the link was full).
 #[derive(Debug)]
 pub struct Distance {
     least_us: u64,
@@ -493,12 +558,15 @@ impl Distance {
     }
 
     /// Some: it just became clear. The round trip, 0 = close.
-    pub fn on_report(&mut self, rtt_min_us: u64, far: bool) -> Option<u64> {
+    pub fn on_report(&mut self, rtt_min_us: u64, far: bool, outside: bool) -> Option<u64> {
         if rtt_min_us == 0 {
             return None;
         }
         self.least_us = self.least_us.min(rtt_min_us);
         self.reports += 1;
+        if outside {
+            return (!far).then_some(rtt_min_us);
+        }
         if far {
             return (rtt_min_us < FAR_RTT_US / 2).then_some(0);
         }
@@ -560,6 +628,17 @@ mod tests {
         // More than was asked for: all of that, soon.
         let (rates, _) = over(&mut |_| (200.0, 40.0, 0.02), 20, 40_000);
         assert!(rates[24..].iter().all(|r| *r == 40.0), "{rates:?}");
+    }
+
+    #[test]
+    fn a_very_bad_link_is_no_dead_one() {
+        // Far less than it begins with: found within three seconds, and kept to.
+        let (rates, worst) = over(&mut |_| (1.5, 80.0, 0.03), 60, 50_000);
+        assert!(rates[6..].iter().all(|r| *r < 1.9) && worst < 140.0, "{worst} {rates:?}");
+        assert!(average(&rates[40..]) > 0.9, "{rates:?}");
+        // One packet in eight gets lost, whatever is sent: no reason to send less and less.
+        let (rates, _) = over(&mut |_| (12.0, 80.0, 0.12), 60, 50_000);
+        assert!(average(&rates[20..]) > 7.0, "{rates:?}");
     }
 
     #[test]
@@ -669,11 +748,15 @@ mod tests {
     fn far_or_only_full() {
         // A full LAN: the first round trip was short.
         let mut d = Distance::new(3_000);
-        assert!([40_000, 60_000, 60_000, 60_000, 60_000, 60_000, 60_000].iter().all(|r| d.on_report(*r, false).is_none()));
+        assert!([40_000, 60_000, 60_000, 60_000, 60_000, 60_000, 60_000].iter().all(|r| d.on_report(*r, false, false).is_none()));
         let mut d = Distance::new(0);
-        let far: Vec<_> = [40_000, 38_000, 0, 41_000, 60_000, 45_000, 40_000].iter().map(|r| d.on_report(*r, false)).collect();
+        let far: Vec<_> = [40_000, 38_000, 0, 41_000, 60_000, 45_000, 40_000].iter().map(|r| d.on_report(*r, false, false)).collect();
         assert_eq!(far[..6], [None; 6]);
         assert_eq!(far[6], Some(38_000));
-        assert_eq!((d.on_report(20_000, true), d.on_report(3_000, true)), (None, Some(0)));
+        assert_eq!((d.on_report(20_000, true, false), d.on_report(3_000, true, false)), (None, Some(0)));
+        // Over the internet: far at once, and however short the round trip; until it is the LAN after all.
+        let mut d = Distance::new(4_000);
+        assert_eq!((d.on_report(0, false, true), d.on_report(4_000, false, true)), (None, Some(4_000)));
+        assert_eq!((d.on_report(3_000, true, true), d.on_report(3_000, true, false)), (None, Some(0)));
     }
 }
