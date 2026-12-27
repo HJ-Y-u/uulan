@@ -1091,6 +1091,10 @@ impl NvencEncoder {
         check_status(self.api, st.sess.enc, status, "nvEncReconfigureEncoder")
     }
 
+    /// Another preset when pictures take too long, or far less than they may. Presets differ in the
+    /// SPS and PPS (P2, P3 and P4 default to 1, 2 and 4 reference pictures), which only a keyframe
+    /// carries: without one right after the change the viewer reads all that follows with the old
+    /// ones, and its picture turns to noise.
     fn maybe_adapt_preset(&self, st: &mut NvencState, elapsed_ms: f64) {
         if st.preset_locked {
             return;
@@ -1121,6 +1125,7 @@ impl NvencEncoder {
                         st.preset, ewma, ewma / self.mp, budget_ms
                     ));
                     st.preset = next;
+                    self.force_key.store(true, Relaxed);
                 }
             }
         } else if ewma < budget_ms * 0.55 {
@@ -1139,6 +1144,7 @@ impl NvencEncoder {
                         st.preset, ewma, ewma / self.mp, budget_ms
                     ));
                     st.preset = next;
+                    self.force_key.store(true, Relaxed);
                 }
             }
         } else {
