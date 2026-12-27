@@ -342,7 +342,8 @@ pub fn some_of(ports: RangeInclusive<u16>) -> Vec<u16> {
 
 /// The socket of this end that hears of one of the other end, and where that one is.
 /// `opened`: the first ones are.
-async fn meet(part: Part, mine: &Token, theirs: &Token, opened: oneshot::Sender<()>) -> (UdpSocket, SocketAddr) {
+/// `came`: from where the first packet of the other end came, even if there is no pair after it.
+async fn meet(part: Part, mine: &Token, theirs: &Token, opened: oneshot::Sender<()>, came: &Mutex<Option<SocketAddr>>) -> (UdpSocket, SocketAddr) {
     let Part { mut socks, asks, opens, hops, first, .. } = part;
     let mut opened = Some(opened);
     let chooses = !asks.is_empty();
@@ -391,6 +392,7 @@ async fn meet(part: Part, mine: &Token, theirs: &Token, opened: oneshot::Sender<
     let hearing = async {
         loop {
             let (i, from, what) = next(&socks, mine).await;
+            came.lock().unwrap().get_or_insert(from);
             match what {
                 ASK => {
                     if !heard.swap(true, Relaxed) && hops.is_some() {
@@ -450,11 +452,10 @@ pub async fn through(ep: &Endpoint, c: &Connection, viewer: bool, net: JoinHandl
         let message = mine.message();
         let (_, theirs) = tokio::try_join!(say(c, &message), hears.that(|m| Told::read(m).filter(|t| t.round == round)))?;
         changes |= round < 2 && !matches!(&theirs.net, Theirs::Fixed(all) if all.len() == 1);
-        {
-            let mut how = how.lock().unwrap();
-            let sep = if how.is_empty() { "" } else { "; " };
-            *how += &format!("{sep}round {round}: {} here, {} there", mine.net.shown(), theirs.net.shown());
-        }
+        let began = Instant::now();
+        let note = |what: String| *how.lock().unwrap() += &what;
+        let sep = if round == 0 { "" } else { "; " };
+        note(format!("{sep}round {round}: {} here, {} there", mine.net.shown(), theirs.net.shown()));
         // (iroh, which the viewer's starts, tries where the other end says it is; and at once, when
         // there is something new.)
         let here = if viewer { None } else { Some(Here::new(ep, theirs.name).await) };
@@ -467,8 +468,9 @@ pub async fn through(ep: &Endpoint, c: &Connection, viewer: bool, net: JoinHandl
         };
         // (Over UDP it didn't work, though it should have: perhaps somebody on the way minds.)
         let Some(part) = part(net, &theirs.net, viewer, round).filter(|_| round + 1 < ROUNDS) else {
-            if let Some(s) = tcp::meet(ep, c, &mut hears, viewer, round).await? {
+            if let Some(s) = tcp::meet(ep, c, &mut hears, viewer, round, &note).await? {
                 let real = s.peer_addr()?;
+                note(format!(", met {real}"));
                 put(Arc::new(Stream::new(s, name)), real).await;
             }
             sleep(IROH).await;
@@ -478,6 +480,7 @@ pub async fn through(ep: &Endpoint, c: &Connection, viewer: bool, net: JoinHandl
             let _ = timeout(part.within, hears.that(|m| opened(m, round))).await;
         }
         let (within, chooses) = (part.within, !part.asks.is_empty());
+        let came = Mutex::new(None);
         let met = async {
             let (tell, told) = oneshot::channel();
             let opened = async {
@@ -487,11 +490,19 @@ pub async fn through(ep: &Endpoint, c: &Connection, viewer: bool, net: JoinHandl
                 std::future::pending().await
             };
             tokio::select! {
-                pair = meet(part, &mine.token, &theirs.token, tell) => pair,
+                pair = meet(part, &mine.token, &theirs.token, tell, &came) => pair,
                 () = opened => unreachable!(),
             }
         };
-        let Ok((s, real)) = timeout(within, met).await else { continue };
+        let met = timeout(within, met).await;
+        let ms = began.elapsed().as_millis();
+        // (Then iroh didn't take it, or not in time, if there is another round.)
+        note(match (&met, *came.lock().unwrap()) {
+            (Ok((_, real)), _) => format!(", met {real} after {ms} ms"),
+            (_, Some(from)) => format!(", only heard {from}, {ms} ms"),
+            _ => format!(", heard nothing, {ms} ms"),
+        });
+        let Ok((s, real)) = met else { continue };
         let pair = Arc::new(Pair { s: netwatch::UdpSocket::from_std(s.into_std()?)?, real, name });
         put(pair.clone(), real).await;
         let used = Instant::now() + IROH;

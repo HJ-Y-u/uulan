@@ -135,12 +135,13 @@ async fn is_it(mut s: TcpStream, mine: Token, theirs: Token, viewer: bool) -> io
     Ok(s)
 }
 
-/// A connection straight to the other end. None: there is no way.
-pub async fn meet(ep: &Endpoint, c: &Connection, hears: &mut Hears<'_>, viewer: bool, round: u8) -> Result<Option<TcpStream>> {
+/// A connection straight to the other end. None: there is no way. `note`: for the log.
+pub async fn meet(ep: &Endpoint, c: &Connection, hears: &mut Hears<'_>, viewer: bool, round: u8, note: &impl Fn(String)) -> Result<Option<TcpStream>> {
     let Port { listens, port, seen, _open } = port(ep).await?;
     let mine: Token = some()?;
     let message = message(round, &mine, &seen);
     let (_, (theirs, to)) = tokio::try_join!(say(c, &message), hears.that(|m| read(m, round)))?;
+    note(format!(", over TCP {seen:?} here, {to:?} there"));
     if seen.is_empty() && to.is_empty() {
         return Ok(None);
     }
