@@ -253,6 +253,8 @@ fn part(net: Net, theirs: &Theirs, viewer: bool, round: u8) -> Option<Part> {
     let hops = HOPS.get(round as usize / 2).copied().filter(|_| round % 2 == 0);
     let p = Part { socks: vec![], asks: vec![], opens: vec![], hops, first: None, within };
     let long = Duration::from_millis(4000);
+    // (Where there are several addresses, it may well take another round: soon.)
+    let any = |seen: &[SocketAddr]| if ips(seen).len() > 1 { Duration::from_millis(3000) } else { long };
     Some(match (net, theirs) {
         (Net::Fixed(s, _), Theirs::Fixed(to)) => {
             let asks = viewer == (round % 2 == 1);
@@ -266,10 +268,10 @@ fn part(net: Net, theirs: &Theirs, viewer: bool, round: u8) -> Option<Part> {
         (Net::Fixed(s, _), Theirs::Any(seen, ports)) => {
             let several = if ips(seen).len() > 1 { 2 } else { 1 };
             let opens = anywhere(seen, ports.clone(), OPENED * several);
-            Part { socks: vec![s], first: Some(opens.len().min(FIRST * several)), opens, within: long, ..p }
+            Part { socks: vec![s], first: Some(opens.len().min(FIRST * several)), opens, within: any(seen), ..p }
         }
         (Net::Counts(_), Theirs::Fixed(to)) => Part { socks: card::sockets(COUNTED), asks: to[..1].to_vec(), first: Some(0), within: long, ..p },
-        (Net::Any(..), Theirs::Fixed(to)) => Part { socks: card::sockets(ANY), asks: to[..1].to_vec(), first: Some(0), within: long, ..p },
+        (Net::Any(seen, _), Theirs::Fixed(to)) => Part { socks: card::sockets(ANY), asks: to[..1].to_vec(), first: Some(0), within: any(&seen), ..p },
         (Net::Counts(_), Theirs::Counts(seen)) => {
             let to = vec![SocketAddr::new(seen[0].ip(), seen[0].port().checked_add(AHEAD)?)];
             let (asks, opens) = if viewer { (to, vec![]) } else { (vec![], to) };
@@ -413,22 +415,46 @@ async fn meet(part: Part, mine: &Token, theirs: &Token, opened: oneshot::Sender<
     (socks.swap_remove(i), there)
 }
 
+/// Whether an end whose network seems to keep ports is to do as if it didn't: where it has `several`
+/// addresses, unless the other end's `changes` as well. Otherwise after that was in vain: nothing tells
+/// then which of the two is wrong. So one does and the other doesn't, by turns.
+fn doubts(round: u8, viewer: bool, several: bool, changes: bool) -> bool {
+    match (several, changes) {
+        // (Neither has heard of the other yet.)
+        (true, _) if round == 0 => viewer,
+        (true, false) => true,
+        (true, true) => viewer == (round % 2 == 1),
+        (false, true) => false,
+        (false, false) => round >= 2 && viewer == (round == 2),
+    }
+}
+
 /// Looks for a pair, round after round, and puts it in `hole` for iroh to use. `net`: how the network
 /// here is. Returns when all was tried.
 pub async fn through(ep: &Endpoint, c: &Connection, viewer: bool, net: JoinHandle<Net>, hole: &Mutex<Option<Arc<Hole>>>, how: &Mutex<String>) -> Result<()> {
     let main = ep.bound_sockets().into_iter().find(|a| a.is_ipv4()).and_then(netwatch::socket_on).context("no IPv4")?;
     let mut hears = Hears { c, early: Vec::new() };
     let mut first = Some(net.await?);
+    let mut changes = false;
     for round in 0..ROUNDS {
         let net = match first.take() {
             Some(net) => net,
             None => ports::here(ep).await,
         };
+        let net = match net {
+            Net::Fixed(_, seen) if doubts(round, viewer, seen.len() > 1, changes) => ports::after_all(ep, &seen).await,
+            net => net,
+        };
         let name = new_name()?;
         let mine = Told { round, net: (&net).into(), token: some()?, name };
         let message = mine.message();
         let (_, theirs) = tokio::try_join!(say(c, &message), hears.that(|m| Told::read(m).filter(|t| t.round == round)))?;
-        *how.lock().unwrap() = format!("round {round}: {} here, {} there", mine.net.name(), theirs.net.name());
+        changes |= round < 2 && !matches!(&theirs.net, Theirs::Fixed(all) if all.len() == 1);
+        {
+            let mut how = how.lock().unwrap();
+            let sep = if how.is_empty() { "" } else { "; " };
+            *how += &format!("{sep}round {round}: {} here, {} there", mine.net.shown(), theirs.net.shown());
+        }
         // (iroh, which the viewer's starts, tries where the other end says it is; and at once, when
         // there is something new.)
         let here = if viewer { None } else { Some(Here::new(ep, theirs.name).await) };
@@ -491,6 +517,13 @@ impl From<&Net> for Theirs {
 }
 
 impl Theirs {
+    /// The same with the addresses.
+    fn shown(&self) -> String {
+        let (Theirs::Fixed(all) | Theirs::Counts(all) | Theirs::Any(all, _)) = self else { return self.name().into() };
+        let some: Vec<_> = all.iter().take(12).map(|a| a.to_string()).collect();
+        format!("{} ({})", self.name(), some.join(" "))
+    }
+
     /// For the log.
     pub fn name(&self) -> &'static str {
         match self {
@@ -602,6 +635,17 @@ impl Detour for Pair {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_end_at_a_time_doubts_its_network() {
+        for (viewers, hosts) in [(false, false), (true, false), (false, true), (true, true)] {
+            let each: Vec<_> = (0..ROUNDS - 1).map(|r| (doubts(r, true, viewers, hosts), doubts(r, false, hosts, viewers))).collect();
+            assert!(each[0] == (viewers, false) && each.iter().all(|(v, h)| !(*v && *h)), "{each:?}");
+            // The one that has reason to, or both in turn.
+            let ever = (each.iter().any(|b| b.0), each.iter().any(|b| b.1));
+            assert_eq!(ever, if viewers == hosts { (true, true) } else { (viewers, hosts) });
+        }
+    }
 
     #[test]
     fn what_is_told() {

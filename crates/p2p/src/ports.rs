@@ -15,6 +15,8 @@ use tokio::net::UdpSocket;
 use tokio::task::JoinSet;
 use tokio::time::sleep;
 
+/// Servers that the first socket asks.
+const FEW: usize = 4;
 /// Sockets that ask, beside the first, and how long after one another.
 const QUESTIONS: usize = 8;
 const APART: Duration = Duration::from_millis(10);
@@ -54,7 +56,7 @@ pub async fn here(ep: &Endpoint) -> Net {
     // (One answer tells nothing.)
     for again in [false, true] {
         let Some(s) = card::sockets(1).pop() else { return Net::Silent };
-        let now = stun::seen_by(&s, &servers, 2).await;
+        let now = stun::seen_by(&s, &servers[..servers.len().min(FEW)], 3).await;
         let mut seen: Vec<_> = now.iter().map(|(_, a)| *a).collect();
         seen.sort();
         seen.dedup();
@@ -78,9 +80,23 @@ pub async fn here(ep: &Endpoint) -> Net {
     if first.is_empty() {
         return Net::Silent;
     }
-    let now = more(&servers).await;
+    let now = more(&others(servers)).await;
     before.extend(first.iter().chain(&now).map(|a| (Instant::now(), *a)));
     judge(&before.iter().map(|(_, a)| *a).collect::<Vec<_>>(), now.len())
+}
+
+/// The network keeps ports, it seemed (`seen`), but nobody gets through to them: a carrier may have an
+/// address and a port for each place, always the same ones, and a few places don't show it.
+pub async fn after_all(ep: &Endpoint, seen: &[SocketAddr]) -> Net {
+    let now = more(&others(stun::servers(ep).await)).await;
+    any(now.iter().rev().chain(seen).copied().collect())
+}
+
+/// Those that weren't asked yet first: each may be told of another address.
+fn others(mut servers: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let few = servers.len().min(FEW);
+    servers.rotate_left(few);
+    servers
 }
 
 /// What several new sockets are seen as, in the order they asked.

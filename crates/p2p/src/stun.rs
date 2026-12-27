@@ -20,6 +20,8 @@ use tokio::time::{interval, sleep, timeout};
 const SERVERS: [(&str, u16); 4] =
     [("stun.douyucdn.cn", 18000), ("stun.hitv.com", 3478), ("stun.chat.bilibili.com", 3478), ("stun.miwifi.com", 3478)];
 
+/// Of the servers behind a name, so many are asked at most.
+const EACH: usize = 4;
 /// Asked again this often, which also keeps the way through the router open.
 const AGAIN: Duration = Duration::from_secs(25);
 /// How long the others may take once one has answered.
@@ -136,28 +138,31 @@ pub async fn servers(ep: &Endpoint) -> Vec<SocketAddr> {
         return all.clone();
     }
     let Ok(names) = ep.dns_resolver() else { return Vec::new() };
-    let mut all = JoinSet::new();
+    let mut all: JoinSet<Option<Vec<SocketAddr>>> = JoinSet::new();
     for (host, port) in SERVERS {
         let names = names.clone();
-        all.spawn(async move { Some(SocketAddr::new(names.lookup_ipv4(host, Duration::from_secs(2)).await.ok()?.next()?, port)) });
+        all.spawn(async move { Some(names.lookup_ipv4(host, Duration::from_secs(2)).await.ok()?.map(|ip| SocketAddr::new(ip, port)).collect()) });
     }
-    let mut at = Vec::new();
+    let mut at: Vec<Vec<SocketAddr>> = Vec::new();
     let end = sleep(Duration::from_secs(2));
     tokio::pin!(end);
     loop {
         tokio::select! {
             one = all.join_next() => match one {
-                Some(Ok(Some(a))) if public(&a) => at.push(a),
+                Some(Ok(Some(a))) if a.iter().any(public) => at.push(a.into_iter().filter(public).collect()),
                 Some(_) => continue,
                 None => break,
             },
             () = &mut end => break,
         }
-        // (Two are enough to compare.)
-        let more = if at.len() < 2 { 2000 } else { 50 };
+        // (Two are enough to compare; more tell more.)
+        let more = if at.len() < 2 { 2000 } else { 200 };
         end.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(more));
     }
-    if at.len() > 1 {
+    let several = at.len() > 1;
+    // One of each name, then the next ones.
+    let at: Vec<_> = (0..EACH).flat_map(|i| at.iter().filter_map(move |a| a.get(i).copied())).collect();
+    if several {
         *AT.lock().unwrap() = Some((Instant::now(), at.clone()));
     }
     at
