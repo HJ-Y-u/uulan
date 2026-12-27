@@ -156,25 +156,35 @@ Windows 控制 Mac 时默认 Ctrl 和 Win 互换，按 Windows 的习惯直接�
 
 #### 用自己的服务器
 
-公共服务器都在国外，不保证稳定。可以在有公网 IP 的机器上运行 [iroh-relay](https://github.com/n0-computer/iroh/releases)（1.7），
-在被控端「外网直连」的「服务器」里填它的地址，uulan 会检查能不能用。控制端不用填，服务器地址已经在新的设备码里。
+公共服务器都在国外，碰头要 1–2 秒，也不保证稳定。自己有带公网 IP 的服务器（Debian、Ubuntu 等）时，一条命令装好 [iroh-relay](https://github.com/n0-computer/iroh)：
 
-```toml
-# iroh-relay --config-path relay.toml
-enable_quic_addr_discovery = true
-
-[tls]
-hostname = "relay.example.com"
-contact = "you@example.com"
-cert_mode = "LetsEncrypt"
-
-# 只用来打洞：限速以后，别人拿去也转发不了画面
-[limits.client.rx]
-bytes_per_second = 4096
-max_burst_bytes = 16384
+```bash
+tools/relay-server.sh root@1.2.3.4                      # 用 IP，默认 8443 端口。国内服务器用这个，不涉及域名备案拦截
+tools/relay-server.sh root@1.2.3.4 relay.example.com    # 用域名，默认 443 端口。域名要先解析到这台服务器
 ```
 
-防火墙放行 TCP 80、443，最好也放行 UDP 7842（STUN 查不到公网地址时用它查）。不要关 `enable_relay`，两台电脑要靠它约好同时打洞。
+它会安装程序、申请并自动续期 Let's Encrypt 证书（运行即表示同意 [服务条款](https://letsencrypt.org/repository/)），最后检查能不能访问。安全组和防火墙要放行：
+
+| 端口 | 用途 |
+|---|---|
+| TCP 80 | 申请和续期证书。IP 证书只有 6 天，每 3 天续一次 |
+| TCP 8443 或 443 | 碰头，可以用 `--port` 换 |
+| UDP 7842 | 查公网地址，可以不放行 |
+
+服务器只用来碰头，每个连接限速 4 KB/s，画面和文件不经过它。`--remove` 删除。
+
+在被控端「外网直连」的「服务器」里填地址，uulan 会逐个检查能不能用。控制端不用填。有两种填法：
+
+- **直接填** `1.2.3.4:8443` 或 `relay.example.com`。
+- **填一个域名，用 TXT 记录指向服务器**。换服务器时只改记录，设备码和二维码不变，也不用更新软件。例如填 `uulan.example.com`，解析里加：
+
+  | 主机记录 | 类型 | 记录值 |
+  |---|---|---|
+  | `uulan` | TXT | `uulan=1.2.3.4:8443` |
+
+  有多台时用空格隔开：`uulan=1.2.3.4:8443 relay.example.com`。记录改了以后，被控端在 TTL 过期后一分钟内换过去，已经连上的会话不断。连接服务器时不会出现这个域名，不会被当成未备案域名拦截；记录里写的如果是域名，连接时会出现。
+
+被控端同时也在公共服务器上，自己的服务器连不上时自动用公共的。
 
 ### 虚拟局域网
 
