@@ -12,7 +12,7 @@
 
 use super::hub::{Hub, Sock};
 use crate::ports::{self, Net, BLOCK};
-use crate::punch::{fine, likely, packet, some_of, Theirs, AHEAD, BOTH, COUNTED, FIRST, HOPS, THIS};
+use crate::punch::{anywhere, fine, ips, likely, packet, some_of, Theirs, AHEAD, BOTH, COUNTED, FIRST, HOPS, OPENED, THIS};
 use crate::{card, stun, tcp};
 use iroh::Endpoint;
 use std::collections::HashSet;
@@ -24,12 +24,17 @@ use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
-/// After so many rounds the page gives up.
-pub const ROUNDS: u8 = 4;
+/// After so many rounds the page gives up. (The last one is over TCP.)
+const ROUNDS: u8 = 4;
+/// The same where its ports may be any and it has several addresses: there each round is luck.
+const ROUNDS_SEVERAL: u8 = 5;
 /// Connections of a page whose ports may be any. With two sockets here, each open for 2048 ports, that
 /// gets through 98 % of the times, a second round almost always.
 const ANY: usize = 64;
 const TWO: usize = 2;
+/// The same of one that has several addresses, too: as many as a page can have, and half as many ports
+/// more. With eight addresses that is right 2 of 3 times in a round, if its ports really are any.
+const ANY_SEVERAL: usize = 96;
 /// Sockets here for each of the page's ports, where this end counts, and those ports.
 const EACH: usize = 48;
 const PORTS: usize = 4;
@@ -67,18 +72,23 @@ impl Page {
     }
 }
 
+/// Of an end whose ports may be any.
+pub type Seen = (Vec<SocketAddr>, RangeInclusive<u16>);
+
 /// What it is to do now.
 #[derive(Default)]
 pub struct Plan {
     /// Say again how it is, with so many connections of its own.
     pub more: usize,
-    pub any: Option<(IpAddr, RangeInclusive<u16>)>,
+    pub any: Option<Seen>,
     /// Where each of its own connections is to ask.
     pub own: Vec<Vec<SocketAddr>>,
     /// So many new ones, and where they ask.
     pub new: (usize, Vec<SocketAddr>),
     /// Those are for TCP.
     pub tcp: bool,
+    /// There is no more to try after this.
+    pub last: bool,
     /// How long it may take.
     pub within: Duration,
     /// To be held as long.
@@ -89,28 +99,31 @@ pub struct Plan {
 
 /// Opens this end's router for the page, as far as that goes, and says what the page is to do.
 /// `any`: what it said last time, if that was that ports here may be any and the page should come again.
-pub async fn round(hub: &Arc<Hub>, ep: &Endpoint, page: &Page, round: u8, any: Option<(IpAddr, RangeInclusive<u16>)>) -> Plan {
+pub async fn round(hub: &Arc<Hub>, ep: &Endpoint, page: &Page, round: u8, any: Option<Seen>) -> Plan {
     let theirs = page.net();
     let net = match any {
         // (Then it doesn't matter.)
         _ if theirs == Theirs::Silent => Net::Silent,
-        Some((ip, range)) => Net::Any(ip, range),
+        Some((seen, range)) => Net::Any(seen, range),
         None => ports::here(ep).await,
     };
     let how = match theirs {
         Theirs::Silent => "no UDP there".into(),
         _ => {
-            let ips: HashSet<_> = page.own.iter().chain(&page.seen).filter(|a| fine(a)).map(SocketAddr::ip).collect();
-            format!("{} here, {} there ({} addresses)", Theirs::from(&net).name(), theirs.name(), ips.len())
+            let all: Vec<_> = page.own.iter().chain(&page.seen).filter(|a| fine(a)).copied().collect();
+            let last: Vec<_> = all.iter().rev().take(8).map(SocketAddr::to_string).collect();
+            format!("{} here, {} there on {} addresses: {}", Theirs::from(&net).name(), theirs.name(), ips(&all).len(), last.join(" "))
         }
     };
     // (Every other time as far as they go: somebody on the way may mind the others, or the router that
     // counts is farther away.)
     let hops = HOPS.get(round as usize / 2).copied().filter(|_| round % 2 == 0);
     let within = Duration::from_millis(4000);
-    let plan = Plan { within, how, ..Plan::default() };
+    let several = matches!(&theirs, Theirs::Any(seen, _) if ips(seen).len() > 1);
+    let last = round + 1 >= if several { ROUNDS_SEVERAL } else { ROUNDS };
+    let plan = Plan { within, how, last, ..Plan::default() };
     let listen = |all: Vec<_>| all.into_iter().map(|s| hub.listen(s)).collect::<Vec<_>>();
-    if round + 1 == ROUNDS {
+    if last {
         return over_tcp(hub, ep, page, &theirs, round, plan).await;
     }
     match (net, theirs) {
@@ -126,7 +139,10 @@ pub async fn round(hub: &Arc<Hub>, ep: &Endpoint, page: &Page, round: u8, any: O
             open(&socks, opens.into_iter().map(|a| (0, a)).collect(), hops, first).await;
             Plan { new: (COUNTED, at), _held: socks, ..plan }
         }
-        (Net::Fixed(s, mut at), Theirs::Any(ip, range)) => {
+        (Net::Fixed(s, mut at), Theirs::Any(seen, range)) => {
+            let (n, most) = if several { (ANY_SEVERAL, OPENED * 3 / 2) } else { (ANY, OPENED) };
+            // (It may well take another round then: soon.)
+            let within = if several { Duration::from_millis(3000) } else { within };
             at.truncate(1);
             let mut socks = vec![s];
             if let (Some(s), servers) = (card::sockets(TWO - 1).pop(), stun::servers(ep).await) {
@@ -136,7 +152,7 @@ pub async fn round(hub: &Arc<Hub>, ep: &Endpoint, page: &Page, round: u8, any: O
                 }
             }
             let socks = listen(socks);
-            let one = |i| some_of(range.clone()).into_iter().map(move |p| (i, SocketAddr::new(ip, p)));
+            let one = |i| anywhere(&seen, range.clone(), most).into_iter().map(move |a| (i, a));
             // (By turns, so that the first ones are some of each.)
             let mut each: Vec<_> = (0..socks.len()).map(one).collect();
             let mut opens = Vec::new();
@@ -146,7 +162,7 @@ pub async fn round(hub: &Arc<Hub>, ep: &Endpoint, page: &Page, round: u8, any: O
             }
             let first = FIRST * socks.len();
             open(&socks, opens, hops, first).await;
-            Plan { new: (ANY, at), _held: socks, ..plan }
+            Plan { new: (n, at), within, _held: socks, ..plan }
         }
         (Net::Counts(before), Theirs::Fixed(mut own)) => {
             own.truncate(PORTS);
@@ -159,16 +175,17 @@ pub async fn round(hub: &Arc<Hub>, ep: &Endpoint, page: &Page, round: u8, any: O
             let own = (0..own.len()).map(|k| guess(&before, &after, k)).collect();
             Plan { own, _held: socks, ..plan }
         }
-        (Net::Any(ip, range), Theirs::Fixed(mut own)) => {
+        (Net::Any(seen, range), Theirs::Fixed(mut own)) => {
             if own.len() < PORTS_ANY {
-                return Plan { more: PORTS_ANY - own.len(), any: Some((ip, range)), ..plan };
+                return Plan { more: PORTS_ANY - own.len(), any: Some((seen, range)), ..plan };
             }
             own.truncate(PORTS_ANY);
             let socks = listen(card::sockets(EACH_ANY));
             let opens: Vec<_> = own.iter().flat_map(|a| (0..socks.len()).map(move |i| (i, *a))).collect();
             let first = opens.len() / 2;
             open(&socks, opens, hops, first).await;
-            let some = |_| some_of(range.clone()).into_iter().take(PLACES_ANY).map(|p| SocketAddr::new(ip, p)).collect();
+            let ips = ips(&seen);
+            let some = |_| some_of(range.clone()).into_iter().take(PLACES_ANY).zip(ips.iter().cycle()).map(|(p, ip)| SocketAddr::new(*ip, p)).collect();
             Plan { own: (0..own.len()).map(some).collect(), within: Duration::from_millis(6000), _held: socks, ..plan }
         }
         (Net::Counts(here), Theirs::Counts(there)) => {
@@ -186,12 +203,12 @@ pub async fn round(hub: &Arc<Hub>, ep: &Endpoint, page: &Page, round: u8, any: O
 
 async fn over_tcp(hub: &Arc<Hub>, ep: &Endpoint, page: &Page, theirs: &Theirs, round: u8, plan: Plan) -> Plan {
     let plan = Plan { within: Duration::from_millis(2500), how: plan.how + ", TCP", ..plan };
-    let ips = match theirs {
+    let there = match theirs {
         Theirs::Fixed(all) | Theirs::Counts(all) => vec![all[0].ip()],
-        Theirs::Any(ip, _) => vec![*ip],
+        Theirs::Any(seen, _) => ips(seen),
         Theirs::Silent => page.ip.clone(),
     };
-    let ips: Vec<_> = ips.into_iter().filter(|ip| stun::public(&SocketAddr::new(*ip, 1024))).take(2).collect();
+    let ips: Vec<_> = there.into_iter().filter(|ip| stun::public(&SocketAddr::new(*ip, 1024))).take(2).collect();
     let Ok(here) = tcp::port(ep).await else { return plan };
     // (This end's port has to be one, whoever asks.)
     let (&[at], false) = (&here.seen[..], ips.is_empty()) else { return plan };

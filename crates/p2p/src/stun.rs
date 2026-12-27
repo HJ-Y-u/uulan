@@ -182,6 +182,11 @@ pub async fn asked_from(s: &UdpSocket, server: SocketAddr) -> Option<SocketAddr>
 
 /// The same of several, until `enough` have answered and the others had a moment.
 pub async fn seen_as(s: &UdpSocket, servers: &[SocketAddr], enough: usize) -> Vec<SocketAddr> {
+    seen_by(s, servers, enough).await.into_iter().map(|(_, addr)| addr).collect()
+}
+
+/// With the server that said so.
+pub async fn seen_by(s: &UdpSocket, servers: &[SocketAddr], enough: usize) -> Vec<(SocketAddr, SocketAddr)> {
     let mut id = Id::default();
     let mut all = Vec::<(SocketAddr, SocketAddr)>::new();
     if getrandom::fill(&mut id).is_err() {
@@ -208,7 +213,7 @@ pub async fn seen_as(s: &UdpSocket, servers: &[SocketAddr], enough: usize) -> Ve
         }
     };
     let _ = timeout(Duration::from_millis(650), answers).await;
-    all.into_iter().map(|(_, addr)| addr).collect()
+    all
 }
 
 /// A STUN message came in. (Only who got the question knows its number.)

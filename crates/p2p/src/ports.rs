@@ -23,6 +23,8 @@ pub const BLOCK: u16 = 256;
 /// The other end is told of so many blocks, and of those from earlier times too.
 pub const BLOCKS: usize = 16;
 const EARLIER: Duration = Duration::from_secs(600);
+/// Of those that may be any, so many are told.
+pub const SEEN: usize = 32;
 /// Nothing is asked again so soon.
 const SAME: Duration = Duration::from_secs(2);
 
@@ -31,8 +33,9 @@ pub enum Net {
     Fixed(UdpSocket, Vec<SocketAddr>),
     /// A port for each place, from a few blocks: the last one counted, then the highest of each block.
     Counts(Vec<SocketAddr>),
-    /// A port for each place, somewhere in there.
-    Any(IpAddr, RangeInclusive<u16>),
+    /// A port for each place, somewhere in there; maybe on another address each time. Those seen so far,
+    /// the last ones first.
+    Any(Vec<SocketAddr>, RangeInclusive<u16>),
     /// Nobody answered: it lets no UDP through, or there is none.
     Silent,
 }
@@ -49,20 +52,29 @@ pub async fn here(ep: &Endpoint) -> Net {
     let servers = stun::servers(ep).await;
     let mut first = Vec::new();
     // (One answer tells nothing.)
-    for _ in 0..2 {
+    for again in [false, true] {
         let Some(s) = card::sockets(1).pop() else { return Net::Silent };
-        first = stun::seen_as(&s, &servers, 2).await;
-        let mut seen = first.clone();
+        let now = stun::seen_by(&s, &servers, 2).await;
+        let mut seen: Vec<_> = now.iter().map(|(_, a)| *a).collect();
         seen.sort();
         seen.dedup();
-        // (The same address with two ports.)
-        if seen.windows(2).any(|w| w[0].ip() == w[1].ip()) {
+        let enough = now.len() > 1;
+        if enough && seen.len() == 1 {
+            return Net::Fixed(s, seen);
+        }
+        // The same address with two ports. Or several addresses: that may be as many lines, and each place
+        // has its own; but if it has another one now, a carrier takes any of its addresses each time.
+        let ports = seen.windows(2).any(|w| w[0].ip() == w[1].ip());
+        let any = first.iter().any(|(by, a): &(SocketAddr, SocketAddr)| now.iter().any(|(b, c)| b == by && a.ip() != c.ip()));
+        first.extend(now);
+        if ports || any {
             break;
         }
-        if first.len() > 1 {
+        if enough && again {
             return Net::Fixed(s, seen);
         }
     }
+    let first: Vec<_> = first.into_iter().map(|(_, a)| a).collect();
     if first.is_empty() {
         return Net::Silent;
     }
@@ -92,6 +104,12 @@ fn block(a: &SocketAddr) -> u16 {
 /// `seen`: in the order they were given out, the last `now` of them just now.
 pub fn judge(seen: &[SocketAddr], now: usize) -> Net {
     let Some(last) = seen.last() else { return Net::Silent };
+    let (earlier, latest) = seen.split_at(seen.len().saturating_sub(now));
+    if latest.iter().any(|a| a.ip() != last.ip()) {
+        // (Those from before may be of another network.)
+        let near = |a: &&SocketAddr| latest.iter().any(|b| part(a) == part(b));
+        return any(latest.iter().rev().chain(earlier.iter().rev().filter(near)).copied().collect());
+    }
     let now: Vec<_> = seen[seen.len().saturating_sub(now)..].iter().filter(|a| a.ip() == last.ip()).copied().collect();
     let seen: Vec<_> = seen.iter().filter(|a| a.ip() == last.ip()).copied().collect();
     // The longest count in there. (Something else on the network may have taken one or two in between.)
@@ -116,10 +134,27 @@ pub fn judge(seen: &[SocketAddr], now: usize) -> Net {
         blocks.truncate(BLOCKS);
         return Net::Counts(blocks);
     }
+    any(seen.into_iter().rev().collect())
+}
+
+/// Of the internet, roughly.
+fn part(a: &SocketAddr) -> Option<[u8; 2]> {
+    match a.ip() {
+        IpAddr::V4(ip) => Some([ip.octets()[0], ip.octets()[1]]),
+        IpAddr::V6(_) => None,
+    }
+}
+
+fn any(mut seen: Vec<SocketAddr>) -> Net {
     let (min, max) = seen.iter().fold((u16::MAX, 0), |(min, max), a| (min.min(a.port()), max.max(a.port())));
     let more = (max - min) / 8 + BLOCK;
     let all = seen.len() < 6 || max - min > u16::MAX / 2;
-    Net::Any(last.ip(), if all { 1024..=u16::MAX } else { min.saturating_sub(more).max(1024)..=max.saturating_add(more) })
+    // (Nobody is sent to those below: they are services'.)
+    if seen.iter().any(|a| a.port() >= 1024) {
+        seen.retain(|a| a.port() >= 1024);
+    }
+    seen.truncate(SEEN);
+    Net::Any(seen, if all { 1024..=u16::MAX } else { min.saturating_sub(more).max(1024)..=max.saturating_add(more) })
 }
 
 #[cfg(test)]
@@ -169,6 +204,15 @@ mod tests {
         assert_eq!(all[1..], [30149, 7205, 23771, 7003].map(|p| at(&p)));
         // Another network.
         let there = SocketAddr::from(([198, 51, 100, 7], 5000));
-        assert!(matches!(judge(&[at(&7000), at(&7001), at(&7002), there], 1), Net::Any(ip, _) if ip == there.ip()));
+        assert!(matches!(judge(&[at(&7000), at(&7001), at(&7002), there], 1), Net::Any(seen, _) if seen == [there]));
+    }
+
+    #[test]
+    fn several_addresses() {
+        let on = |n: u8, port| SocketAddr::from(([203, 0, 113, n], port));
+        let before = SocketAddr::from(([198, 51, 100, 7], 5000));
+        let seen = [before, on(9, 4000), on(1, 7000), on(2, 7001), on(1, 7002), on(3, 60000)];
+        let Net::Any(all, _) = judge(&seen, 4) else { panic!() };
+        assert_eq!(all, [on(3, 60000), on(1, 7002), on(2, 7001), on(1, 7000), on(9, 4000)]);
     }
 }

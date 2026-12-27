@@ -26,7 +26,6 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU16;
-use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
@@ -153,7 +152,7 @@ struct Host {
     talks: Mutex<HashMap<EndpointId, Talk>>,
     always: Mutex<Option<Always>>,
     /// `Plan::any`, for the page that was told to come again.
-    any: Mutex<Option<(Instant, (IpAddr, RangeInclusive<u16>))>>,
+    any: Mutex<Option<(Instant, plan::Seen)>>,
 }
 
 /// Sockets that are there all the time, for the ways that need no looking for.
@@ -304,7 +303,7 @@ impl Host {
             new: std::mem::take(&mut plan.new),
             tcp: plan.tcp,
             within: plan.within.as_millis() as u64,
-            last: says.round + 1 >= plan::ROUNDS,
+            last: plan.last,
         };
         (answer, plan)
     }

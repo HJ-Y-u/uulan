@@ -48,7 +48,7 @@ pub const COUNTED: usize = 16;
 const ANY: usize = 256;
 /// Ports opened for those: with so many, one is right 98 % of the times; and as many more meanwhile.
 pub const FIRST: usize = 1024;
-const OPENED: usize = 2 * FIRST;
+pub const OPENED: usize = 2 * FIRST;
 /// Sockets where both count, and the one after the other's count that they send to.
 pub const BOTH: usize = 64;
 pub const AHEAD: u16 = 24;
@@ -69,7 +69,7 @@ pub type Token = [u8; 12];
 pub enum Theirs {
     Fixed(Vec<SocketAddr>),
     Counts(Vec<SocketAddr>),
-    Any(IpAddr, RangeInclusive<u16>),
+    Any(Vec<SocketAddr>, RangeInclusive<u16>),
     Silent,
 }
 
@@ -86,19 +86,24 @@ struct Told {
 impl Told {
     /// u8 version, u8 round, 12 bytes token, u8 kind (0 fixed, 1 counts, 2 any, 3 silent), u8 count, then
     /// addresses (IPv4, u16 port, big-endian): the name, and those of the kind (of any: the first and
-    /// the last port). More may follow one day.
+    /// the last port, and after them u8 count and those seen). More may follow one day.
     fn message(&self) -> Vec<u8> {
         let (kind, addrs) = match &self.net {
             Theirs::Fixed(all) => (0, all.clone()),
             Theirs::Counts(all) => (1, all.clone()),
-            Theirs::Any(ip, r) => (2, vec![(*ip, *r.start()).into(), (*ip, *r.end()).into()]),
+            Theirs::Any(seen, r) => (2, [*r.start(), *r.end()].map(|p| SocketAddr::new(seen[0].ip(), p)).to_vec()),
             Theirs::Silent => (3, vec![]),
         };
         let mut m = [&[VERSION, self.round], &self.token[..], &[kind, addrs.len() as u8]].concat();
-        for a in std::iter::once(self.name).chain(addrs) {
-            let IpAddr::V4(ip) = a.ip() else { continue };
+        let put = |m: &mut Vec<u8>, a: SocketAddr| {
+            let IpAddr::V4(ip) = a.ip() else { return };
             m.extend(ip.octets());
             m.extend(a.port().to_be_bytes());
+        };
+        std::iter::once(self.name).chain(addrs).for_each(|a| put(&mut m, a));
+        if let Theirs::Any(seen, _) = &self.net {
+            m.push(seen.len() as u8);
+            seen.iter().for_each(|a| put(&mut m, *a));
         }
         m
     }
@@ -107,16 +112,19 @@ impl Told {
         let (&[VERSION, round], rest) = m.split_first_chunk()? else { return None };
         let (&token, rest) = rest.split_first_chunk()?;
         let (&[kind, n], rest) = rest.split_first_chunk()?;
-        let mut addrs = rest.chunks_exact(6).map(|a| SocketAddr::from(([a[0], a[1], a[2], a[3]], u16::from_be_bytes([a[4], a[5]]))));
-        let name = addrs.next()?;
-        let addrs: Vec<_> = addrs.take(n as usize).collect();
-        if addrs.len() != n as usize || !addrs.iter().all(fine) || !is_name(&name) {
+        let read = |b: &[u8]| b.chunks_exact(6).map(|a| SocketAddr::from(([a[0], a[1], a[2], a[3]], u16::from_be_bytes([a[4], a[5]])))).collect::<Vec<_>>();
+        let (addrs, rest) = rest.split_at_checked(6 * (1 + n as usize))?;
+        let mut addrs = read(addrs);
+        let name = addrs.remove(0);
+        if !addrs.iter().all(fine) || !is_name(&name) {
             return None;
         }
+        // (Older versions don't say them.)
+        let seen = || Some(read(rest.get(1..1 + 6 * *rest.first()? as usize)?)).filter(|s| !s.is_empty() && s.len() <= ports::SEEN && s.iter().all(fine));
         let net = match (kind, &addrs[..]) {
             (0, [_, ..]) => Theirs::Fixed(addrs),
             (1, [a, ..]) if addrs.len() <= ports::BLOCKS && addrs.iter().all(|b| a.ip() == b.ip()) => Theirs::Counts(addrs),
-            (2, [a, b]) if a.port() <= b.port() => Theirs::Any(a.ip(), a.port()..=b.port()),
+            (2, [a, b]) if a.port() <= b.port() => Theirs::Any(seen().unwrap_or(vec![*a]), a.port()..=b.port()),
             _ => Theirs::Silent,
         };
         Some(Told { round, net, token, name })
@@ -255,9 +263,10 @@ fn part(net: Net, theirs: &Theirs, viewer: bool, round: u8) -> Option<Part> {
             let (opens, first) = likely(seen);
             Part { socks: vec![s], opens, first: Some(first), within: long, ..p }
         }
-        (Net::Fixed(s, _), Theirs::Any(ip, ports)) => {
-            let opens: Vec<_> = some_of(ports.clone()).into_iter().map(|p| SocketAddr::new(*ip, p)).collect();
-            Part { socks: vec![s], first: Some(opens.len().min(FIRST)), opens, within: long, ..p }
+        (Net::Fixed(s, _), Theirs::Any(seen, ports)) => {
+            let several = if ips(seen).len() > 1 { 2 } else { 1 };
+            let opens = anywhere(seen, ports.clone(), OPENED * several);
+            Part { socks: vec![s], first: Some(opens.len().min(FIRST * several)), opens, within: long, ..p }
         }
         (Net::Counts(_), Theirs::Fixed(to)) => Part { socks: card::sockets(COUNTED), asks: to[..1].to_vec(), first: Some(0), within: long, ..p },
         (Net::Any(..), Theirs::Fixed(to)) => Part { socks: card::sockets(ANY), asks: to[..1].to_vec(), first: Some(0), within: long, ..p },
@@ -293,6 +302,25 @@ pub fn likely(seen: &[SocketAddr]) -> (Vec<SocketAddr>, usize) {
     blocks(1);
     blocks(-1);
     (ports.into_iter().map(|p| SocketAddr::new(seen[0].ip(), p)).collect(), first)
+}
+
+/// The different addresses in there.
+pub fn ips(seen: &[SocketAddr]) -> Vec<IpAddr> {
+    let mut known = HashSet::new();
+    seen.iter().map(|a| a.ip()).filter(|ip| known.insert(*ip)).collect()
+}
+
+/// `most` places where the next ones may be of an end whose ports may be any. First in the blocks that
+/// it was seen in: a carrier with several addresses often has a few for each line on each of them. If
+/// not, these are as good as any others.
+pub fn anywhere(seen: &[SocketAddr], ports: RangeInclusive<u16>, most: usize) -> Vec<SocketAddr> {
+    let mut known = HashSet::new();
+    let blocks: Vec<_> = seen.iter().map(|a| (a.ip(), a.port() / BLOCK * BLOCK)).filter(|b| known.insert(*b)).collect();
+    let near = (0..BLOCK).flat_map(|i| blocks.iter().map(move |(ip, start)| SocketAddr::new(*ip, start + i)));
+    let each: Vec<_> = ips(seen).into_iter().map(|ip| (ip, some_of(ports.clone()))).collect();
+    let any = (0..OPENED).flat_map(|i| each.iter().filter_map(move |(ip, ports)| Some(SocketAddr::new(*ip, *ports.get(i)?))));
+    let mut known = HashSet::new();
+    near.chain(any).filter(|a| a.port() >= 1024 && known.insert(*a)).take(most).collect()
 }
 
 /// `OPENED` of them, any.
@@ -456,7 +484,7 @@ impl From<&Net> for Theirs {
         match n {
             Net::Fixed(_, all) => Theirs::Fixed(all.clone()),
             Net::Counts(all) => Theirs::Counts(all.clone()),
-            Net::Any(ip, r) => Theirs::Any(*ip, r.clone()),
+            Net::Any(seen, r) => Theirs::Any(seen.clone(), r.clone()),
             Net::Silent => Theirs::Silent,
         }
     }
@@ -579,13 +607,16 @@ mod tests {
     fn what_is_told() {
         let at = |s: &str| s.parse::<SocketAddr>().unwrap();
         let a = at("203.0.113.5:27248");
-        let nets = [Theirs::Fixed(vec![a]), Theirs::Fixed(vec![a, at("198.51.100.7:2000")]), Theirs::Counts(vec![a, at("203.0.113.5:7000")]), Theirs::Any(a.ip(), 1024..=u16::MAX), Theirs::Silent];
+        let nets = [Theirs::Fixed(vec![a]), Theirs::Fixed(vec![a, at("198.51.100.7:2000")]), Theirs::Counts(vec![a, at("203.0.113.5:7000")]), Theirs::Any(vec![a, at("203.0.113.9:7000")], 1024..=u16::MAX), Theirs::Silent];
         for net in nets {
             let told = Told { round: 2, net, token: [7; 12], name: new_name().unwrap() };
             let m = told.message();
             assert_eq!(Told::read(&m), Some(told));
             assert_eq!(Told::read(&[&m[..], b"more"].concat()), Told::read(&m));
-            assert!((0..m.len()).all(|n| Told::read(&m[..n]).is_none()));
+            // (What older versions say of any ports ends before the addresses.)
+            let least = if m[14] == 2 { 16 + 3 * 6 } else { m.len() };
+            assert!((0..least).all(|n| Told::read(&m[..n]).is_none()));
+            assert!((least..m.len()).all(|n| matches!(Told::read(&m[..n]).unwrap().net, Theirs::Any(s, r) if s == [SocketAddr::new(a.ip(), 1024)] && r == (1024..=u16::MAX))));
         }
         // Nobody is sent to somewhere at home, or to a service.
         for no in ["192.168.0.1:27248", "127.0.0.1:27248", "203.0.113.5:53"] {
@@ -608,6 +639,12 @@ mod tests {
         assert_eq!(all.len(), 6 * 256);
         let last = [65000, 1030].map(|p| SocketAddr::from(([203, 0, 113, 5], p)));
         assert!(likely(&last).0.iter().all(|a| a.port() >= 1024));
+        // On several addresses: the blocks seen first, and no place twice.
+        let on = |n: u8, p: u16| SocketAddr::from(([203, 0, 113, n], p));
+        let all = anywhere(&[on(1, 7000), on(2, 9001), on(1, 7001)], 1024..=u16::MAX, 4096);
+        assert_eq!(all.iter().collect::<HashSet<_>>().len(), 4096);
+        assert!((6912..7168).all(|p| all[..512].contains(&on(1, p))) && (8960..9216).all(|p| all[..512].contains(&on(2, p))));
+        assert_eq!(anywhere(&[on(1, 7000)], 6912..=7167, 2048).len(), 256);
         let mut few = some_of(2000..=2100);
         few.sort();
         assert_eq!(few, (2000..=2100).collect::<Vec<_>>());
