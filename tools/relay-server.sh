@@ -6,20 +6,22 @@
 #   tools/relay-server.sh root@1.2.3.4 relay.example.com    by a domain that leads there
 #
 # Options: --port N (443 with a domain, 8443 without), --ip A (the public one, if ssh goes by a name),
-# --remove. The machine: Debian, Ubuntu or the like with systemd, its firewall open for TCP 80 (for the
-# certificate, now and every few days), the port, and UDP 7842. The certificate is Let's Encrypt's,
-# whose terms (https://letsencrypt.org/repository/) you accept by running this.
+# --webroot DIR (a web server has port 80: the directory of its default site, e.g. /var/www/html, for the
+# certificate), --remove. The machine: Debian, Ubuntu or the like with systemd, its firewall open for
+# TCP 80 (for the certificate, now and every few days), the port, and UDP 7842. The certificate is Let's
+# Encrypt's, whose terms (https://letsencrypt.org/repository/) you accept by running this.
 set -euo pipefail
 
 relay=1.7.0 lego=5.10.3
-usage() { sed -n '2,12s/^# \{0,1\}//p' "$0"; exit 1; }
+usage() { sed -n '2,13s/^# \{0,1\}//p' "$0"; exit 1; }
 fail() { echo "$*" >&2; exit 1; }
 
-to='' domain='' ip='' port='' remove=''
+to='' domain='' ip='' port='' webroot='' remove=''
 while [ $# -gt 0 ]; do
   case $1 in
     --port) port=${2:-}; shift ;;
     --ip) ip=${2:-}; shift ;;
+    --webroot) webroot=${2:-}; shift ;;
     --remove) remove=1 ;;
     -*) usage ;;
     *) if [ -z "$to" ]; then to=$1; elif [ -z "$domain" ]; then domain=$1; else usage; fi ;;
@@ -28,6 +30,8 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$to" ] || usage
 case $domain in *[!A-Za-z0-9.-]*) fail "域名不对：$domain" ;; esac
+case $webroot in ''|/*) ;; *) fail "--webroot 要写完整路径：$webroot" ;; esac
+case $webroot in *[!A-Za-z0-9._/-]*) fail "--webroot 的路径不对：$webroot" ;; esac
 
 work=$(mktemp -d)
 # (One connection for everything: a password is asked for once.)
@@ -38,6 +42,8 @@ root='$([ "$(id -u)" = 0 ] || echo sudo -n)'
 if [ -n "$remove" ]; then
   on "$root bash -s" <<'END'
 systemctl disable --now uulan-relay.service uulan-relay-cert.timer 2>/dev/null
+asked=$(cat /etc/uulan-relay/webroot 2>/dev/null)
+[ -z "$asked" ] || rmdir "$asked/.well-known/acme-challenge" "$asked/.well-known" 2>/dev/null
 rm -rf /etc/systemd/system/uulan-relay*.{service,timer} /usr/local/lib/uulan-relay /etc/uulan-relay /var/lib/uulan-relay
 systemctl daemon-reload
 END
@@ -131,8 +137,8 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/lib/uulan-relay/lego run --accept-tos --account-id uulan --path /var/lib/uulan-relay --http --key-type EC256 --cert.name relay --domains $name$([ -n "$domain" ] || echo " --profile shortlived")
-$common
+ExecStart=/usr/local/lib/uulan-relay/lego run --accept-tos --account-id uulan --path /var/lib/uulan-relay --http --key-type EC256 --cert.name relay --domains $name$([ -n "$domain" ] || echo " --profile shortlived")$([ -z "$webroot" ] || echo " --http.webroot $webroot")
+$common$([ -z "$webroot" ] || printf '\nReadWritePaths=%s' "$webroot/.well-known/acme-challenge")
 END
 cat > "$work/files/uulan-relay-cert.timer" <<END
 [Unit]
@@ -150,11 +156,13 @@ cat > "$work/files/setup.sh" <<'END'
 set -euo pipefail
 umask 022
 cd "$(dirname "$0")"
-port=$1 name=$2
+port=$1 name=$2 webroot=${3:-}
 command -v systemctl >/dev/null || { echo "这台服务器没有 systemd" >&2; exit 1; }
-for p in 80 "$port"; do
+[ -z "$webroot" ] || [ -d "$webroot" ] || { echo "服务器上没有这个目录：$webroot" >&2; exit 1; }
+for p in $([ -n "$webroot" ] || echo 80) "$port"; do
   if command -v ss >/dev/null && ss -Hltnp "sport = :$p" | grep -v iroh-relay >&2; then
     echo "服务器的 TCP $p 端口已被别的程序占用（见上）" >&2
+    [ "$p" != 80 ] || echo "如果是网站服务器，加上 --webroot 和它默认网站的目录，比如 --webroot /var/www/html" >&2
     exit 1
   fi
 done
@@ -164,6 +172,12 @@ sed -i "s/ANY/$any/" relay.toml
 install -d /usr/local/lib/uulan-relay /etc/uulan-relay
 install -m 755 iroh-relay lego /usr/local/lib/uulan-relay/
 install -m 644 relay.toml /etc/uulan-relay/
+rm -f /etc/uulan-relay/webroot
+if [ -n "$webroot" ]; then
+  install -d "$webroot/.well-known"
+  install -d -o uulan-relay "$webroot/.well-known/acme-challenge"
+  echo "$webroot" > /etc/uulan-relay/webroot
+fi
 install -m 644 uulan-relay.service uulan-relay-cert.service uulan-relay-cert.timer /etc/systemd/system/
 systemctl daemon-reload
 # (Another name than before: its certificate is no use.)
@@ -182,7 +196,7 @@ systemctl restart uulan-relay.service uulan-relay-cert.timer
 END
 
 echo "安装到 $to"
-COPYFILE_DISABLE=1 tar cz --no-xattrs -C "$work/files" . | on "d=\$(mktemp -d) && tar xz -C \"\$d\" && $root bash \"\$d/setup.sh\" $port $name; r=\$?; rm -rf \"\$d\"; exit \$r"
+COPYFILE_DISABLE=1 tar cz --no-xattrs -C "$work/files" . | on "d=\$(mktemp -d) && tar xz -C \"\$d\" && $root bash \"\$d/setup.sh\" $port $name $webroot; r=\$?; rm -rf \"\$d\"; exit \$r"
 
 for _ in 1 2 3 4 5; do
   sleep 1
