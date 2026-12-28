@@ -664,7 +664,8 @@ mod tests {
         let (lan, far) = (Ipv4Addr::new(203, 0, 113, 3), Ipv4Addr::new(100, 64, 3, 3));
         let mut f = vec![at(far, "a"), at(lan, "a"), at(Ipv4Addr::new(100, 127, 0, 1), "b")];
         finish(&mut f);
-        assert_eq!(f.iter().map(|f| (f.addr, f.via)).collect::<Vec<_>>(), [(lan, ""), (Ipv4Addr::new(100, 127, 0, 1), FAR)]);
+        // (Windows also says which card leads to the first one.)
+        assert_eq!(f.iter().map(|f| (f.addr, f.via == FAR)).collect::<Vec<_>>(), [(lan, false), (Ipv4Addr::new(100, 127, 0, 1), true)]);
         assert!(is_overlay(far) && !is_overlay(Ipv4Addr::new(100, 128, 0, 1)) && !is_overlay(Ipv4Addr::new(100, 63, 0, 1)));
         assert!(is_public(Ipv4Addr::new(198, 51, 100, 7)) && !is_public(far) && !is_public(Ipv4Addr::new(10, 0, 0, 3)));
     }
