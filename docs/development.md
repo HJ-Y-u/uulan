@@ -5,6 +5,7 @@
 ## 代码结构
 
 - `crates/core`：协议、设置、设备发现、控制端的网络会话（Rust，两端共用）。
+- `crates/p2p`：外网直连（iroh），两端的桥，电脑和安卓用；`vendor/netwatch` 是它依赖的库，改了两处。
 - `crates/ui`：主窗口（设备、本机、设置）和托盘，用 GPUI 写，两端共用。
 - `client`：程序本体 `uulan`。Windows 的控制端在 `client/src/win`，被控端在 `client/src/host`。
 - `crates/mobile-ffi`：控制端连接的 C 接口（Android 还有 JNI），Mac 版和手机端共用。
@@ -60,6 +61,15 @@ GPUI 编译着色器要用其中的 fxc.exe）。打安装包还要 [NSIS 3](htt
 产出 `dist\uulan.exe`（程序本体）和 `dist\uulan-setup.exe`（对外发布的安装包，[installer/uulan.nsi](../installer/uulan.nsi)）。
 只要程序本身的话 `cargo build --release -p uulan`，产出 `target\release\uulan.exe`。
 安装包的图标 `installer/uulan.ico` 由 `installer/make-ico.py` 从 Mac 版图标生成。
+
+### 网页（网站版）
+
+```bash
+tools/package-web.sh          # 要 rustup target add wasm32-unknown-unknown
+```
+
+产出 `dist/web/`：可以放到任何 HTTPS 网站上的网页控制端，只能按设备码从外网直连，见
+[crates/web/README.md](../crates/web/README.md)。网址写在 `crates/core/src/code.rs` 的 `PAGE`，「本机」页的二维码用它。
 
 ### Android 和 iOS
 

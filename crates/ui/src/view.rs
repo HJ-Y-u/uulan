@@ -19,7 +19,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IndexPath, Sizable as _, Theme
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use uulan_core::config::{Appearance, CodecPref, Quality, Resolution, SavedHost, FPS_CHOICES};
-use uulan_core::discovery::Found;
+use uulan_core::discovery::{Found, FAR};
 use uulan_core::keymap::{KeyMap, ModKey};
 use uulan_core::proto::{DisplayInfo, OS_MAC, OS_WINDOWS};
 
@@ -81,6 +81,13 @@ pub struct MainView {
     host_pw: Entity<InputState>,
     editing_host_pw: bool,
     host_pw_error: Option<&'static str>,
+    p2p_server: Entity<InputState>,
+    editing_p2p_server: bool,
+    p2p_server_error: Option<&'static str>,
+    /// A better password, suggested on turning 外网直连 on with one that is too easy.
+    p2p_pw: Entity<InputState>,
+    asking_p2p_pw: bool,
+    p2p_pw_error: Option<&'static str>,
     /// The privacy screen's picture as the 设置 page shows it: None until read, then Some(None)
     /// for black. And why the last pick was refused.
     privacy_img: Option<Option<Arc<Image>>>,
@@ -154,10 +161,12 @@ impl MainView {
         let codec_ix = CodecPref::ALL.iter().position(|c| *c == settings.codec).unwrap_or(0);
         let custom = settings.custom_mbps.to_string();
 
-        let addr = cx.new(|cx| InputState::new(window, cx).placeholder("被控端 IP，例如 192.168.1.20"));
+        let addr = cx.new(|cx| InputState::new(window, cx).placeholder("被控端的 IP 或设备码"));
         let password = cx.new(|cx| InputState::new(window, cx).placeholder("被控端显示的密码").masked(true));
         let custom_mbps = cx.new(|cx| InputState::new(window, cx).default_value(custom));
         let host_pw = cx.new(|cx| InputState::new(window, cx).placeholder("4 到 32 个字符"));
+        let p2p_server = cx.new(|cx| InputState::new(window, cx).placeholder("relay.example.com 或 1.2.3.4:8443"));
+        let p2p_pw = cx.new(|cx| InputState::new(window, cx).default_value(uulan_core::password::random(true)));
         let screen_pw = cx.new(|cx| InputState::new(window, cx).placeholder("主电脑上显示的密码").masked(true));
         let resolution = cx.new(|cx| SelectState::new(res_choices(), Some(IndexPath::new(res_ix)), window, cx));
         let codec_items: Choices = CodecPref::ALL.iter().map(|c| codec_label(*c, hevc).into()).collect();
@@ -197,6 +206,22 @@ impl MainView {
             if let InputEvent::PressEnter { .. } = ev {
                 this.start_with_password(cx);
             }
+        }));
+        subs.push(cx.subscribe_in(&p2p_pw, window, |this, _, ev: &InputEvent, _, cx| match ev {
+            InputEvent::PressEnter { .. } => this.take_p2p_password(cx),
+            InputEvent::Change if this.p2p_pw_error.is_some() => {
+                this.p2p_pw_error = None;
+                cx.notify();
+            }
+            _ => {}
+        }));
+        subs.push(cx.subscribe_in(&p2p_server, window, |this, _, ev: &InputEvent, _, cx| match ev {
+            InputEvent::PressEnter { .. } => this.save_p2p_server(cx),
+            InputEvent::Change if this.p2p_server_error.is_some() => {
+                this.p2p_server_error = None;
+                cx.notify();
+            }
+            _ => {}
         }));
         subs.push(cx.subscribe_in(&host_pw, window, |this, _, ev: &InputEvent, _, cx| match ev {
             InputEvent::PressEnter { .. } => this.save_host_password(cx),
@@ -264,6 +289,12 @@ impl MainView {
             display_ids: Vec::new(),
             show_host_password: false,
             host_pw,
+            p2p_server,
+            editing_p2p_server: false,
+            p2p_server_error: None,
+            p2p_pw,
+            asking_p2p_pw: false,
+            p2p_pw_error: None,
             editing_host_pw: false,
             privacy_img: None,
             privacy_img_error: None,
@@ -304,7 +335,7 @@ impl MainView {
 
     fn save_host_password(&mut self, cx: &mut Context<Self>) {
         let typed = self.host_pw.read(cx).value().to_string();
-        match uulan_core::config::check_password(&typed) {
+        match uulan_core::password::check(&typed, self.state.read(cx).cfg.host.p2p) {
             Ok(pw) => {
                 let pw = pw.to_string();
                 self.editing_host_pw = false;
@@ -317,6 +348,66 @@ impl MainView {
                 cx.notify();
             }
         }
+    }
+
+    /// 外网直连 switched. On, with a password that is too easy for it: asks for a better one first.
+    fn switch_p2p(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.asking_p2p_pw = on && self.state.read(cx).password_is_easy();
+        self.p2p_pw_error = None;
+        if self.asking_p2p_pw {
+            let focus = self.p2p_pw.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        } else {
+            self.state.update(cx, |s, cx| s.set_host_p2p(on, cx));
+        }
+        cx.notify();
+    }
+
+    /// The person agreed to the better password: from now on it is this computer's.
+    fn take_p2p_password(&mut self, cx: &mut Context<Self>) {
+        match uulan_core::password::check(&self.p2p_pw.read(cx).value(), true) {
+            Ok(pw) => {
+                let pw = pw.to_string();
+                self.asking_p2p_pw = false;
+                self.p2p_pw_error = None;
+                self.editing_host_pw = false;
+                self.show_host_password = true;
+                self.state.update(cx, |s, cx| {
+                    s.host_set_password(&pw, cx);
+                    if !s.cfg.host.p2p {
+                        s.set_host_p2p(true, cx);
+                    }
+                });
+            }
+            Err(why) => self.p2p_pw_error = Some(why),
+        }
+        cx.notify();
+    }
+
+    /// The person's own server for 外网直连: the input opens with the one in use.
+    pub fn edit_p2p_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = self.state.read(cx).cfg.host.p2p_server.trim_start_matches("https://").to_string();
+        self.p2p_server.update(cx, |i, cx| i.set_value(now, window, cx));
+        let focus = self.p2p_server.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        self.editing_p2p_server = true;
+        self.p2p_server_error = None;
+        cx.notify();
+    }
+
+    pub fn save_p2p_server(&mut self, cx: &mut Context<Self>) {
+        match uulan_core::config::check_server(&self.p2p_server.read(cx).value()) {
+            Ok(server) => {
+                self.editing_p2p_server = false;
+                self.p2p_server_error = None;
+                // (The same again: to see whether it works by now.)
+                if !server.is_empty() || server != self.state.read(cx).cfg.host.p2p_server {
+                    self.state.update(cx, |s, cx| s.set_p2p_server(server, cx));
+                }
+            }
+            Err(why) => self.p2p_server_error = Some(why),
+        }
+        cx.notify();
     }
 
     fn target(&self, cx: &App) -> Option<(String, u16)> {
@@ -638,6 +729,7 @@ impl MainView {
         // Sessions to addresses in neither list, then the saved devices that aren't in the list above
         // under any address, and those with a session on an address that isn't in it.
         let online: Vec<usize> = s.found.iter().filter_map(|f| s.cfg.saved_for(f, &s.found)).collect();
+        let with_door = s.with_door.clone();
         let mut recent = unlisted_sessions(&s.running, |a, p| s.found_for(a, p).is_some() || s.cfg.host(a, p).is_some());
         recent.extend(
             s.cfg
@@ -656,7 +748,7 @@ impl MainView {
                     .py_2()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child("正在搜索局域网里的设备…  请确认对方已打开 uulan 并允许被控，两台电脑在同一局域网。也可以在下面直接输入 IP。"),
+                    .child("正在搜索局域网里的设备…  请确认对方已打开 uulan 并允许被控，两台电脑在同一局域网。也可以在下面直接输入 IP 或设备码。"),
             );
         }
         for (i, f) in found.iter().enumerate() {
@@ -675,6 +767,9 @@ impl MainView {
                     Some(true) if is_screen_of(&h.addr, h.port) => format!("{}  ·  正在当它的副屏", target_string(&h.addr, h.port)),
                     Some(true) => format!("{}  ·  正在控制", target_string(&h.addr, h.port)),
                     Some(false) => format!("{}  ·  正在连接…", target_string(&h.addr, h.port)),
+                    None if with_door.iter().any(|(a, p)| *a == h.addr && *p == h.port) => {
+                        format!("{}  ·  不在这个局域网，可以外网直连", target_string(&h.addr, h.port))
+                    }
                     None => format!("{}  ·  离线或未响应", target_string(&h.addr, h.port)),
                 };
                 let (a, p, saved) = (h.addr.clone(), h.port, h.clone());
@@ -735,6 +830,7 @@ impl MainView {
         let addr = f.addr.to_string();
         let shown = match (f.via, f.mac_via) {
             ("", "") => addr.clone(),
+            (FAR, _) => format!("{addr}  ·  {FAR}"),
             (l, "") => format!("{addr}  ·  本机{l}"),
             ("", m) => format!("{addr}  ·  对方{m}"),
             (l, m) => format!("{addr}  ·  本机{l} → 对方{m}"),
@@ -1270,7 +1366,11 @@ impl MainView {
                 None => div()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child("对方连接时输入这个密码。保存后，正在进行的连接不受影响。"),
+                    .child(if self.state.read(cx).cfg.host.p2p {
+                        "外网直连开着：至少 8 个字符，要有字母和数字。"
+                    } else {
+                        "对方连接时输入这个密码。保存后，正在进行的连接不受影响。"
+                    }),
             });
         let pw_row = h_flex()
             .gap_1()
@@ -1400,6 +1500,7 @@ impl MainView {
             if needs_perm || warning.is_some() { (perm_block, None) } else { (None, perm_block) };
         let privacy = self.privacy_block(cx);
         let web = self.web_block(cx);
+        let p2p = self.p2p_block(cx);
         v_flex()
             .gap_5()
             .child(page_header("本机", "让其他设备控制这台电脑", None, &theme))
@@ -1442,6 +1543,7 @@ impl MainView {
                         .child(info_row("密码", pw_row, false, &theme)),
                 ),
             )
+            .child(p2p)
             .children(web)
             .child(privacy)
             .children(perm_bottom)
@@ -1451,6 +1553,157 @@ impl MainView {
                 "对方连不上时，检查 系统设置 › 网络 › 防火墙 是否阻止了传入连接。"
             }))
             .into_any_element()
+    }
+
+    /// 外网直连: the switch, and what goes over other people's servers.
+    fn p2p_block(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let s = self.state.read(cx);
+        let (wanted, error, works) = (s.cfg.host.p2p, s.host_p2p_error.clone(), s.p2p_server_works.clone());
+        let server = s.cfg.host.p2p_server.trim_start_matches("https://").to_string();
+        let ask = s.password_is_easy() && (wanted || self.asking_p2p_pw);
+        let code = s.cfg.host.found_by().filter(|_| !ask);
+        let g = group(&theme).child(setting_row(
+            "允许从外网直连这台电脑",
+            Some("不在同一个局域网也能控制这台电脑。画面和操作直接传输，不经过服务器。".into()),
+            Switch::new("host-p2p").checked(wanted).on_click(cx.listener(|this, c: &bool, window, cx| this.switch_p2p(*c, window, cx))),
+            true,
+            &theme,
+        ));
+        let g = g.children(error.map(|why| {
+            div().px_4().py_3().border_t_1().border_color(theme.border).text_sm().text_color(theme.danger).child(why)
+        }));
+        let g = if ask {
+            let title = if wanted { "密码太简单，外网直连已暂停" } else { "从外网连接，要用更强的密码" };
+            g.border_color(theme.warning).child(
+                v_flex()
+                    .px_4()
+                    .py_3()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(status_item(theme.warning, title.into()))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(Input::new(&self.p2p_pw).w(px(210.)))
+                            .child(
+                                Button::new("p2p-pw-take")
+                                    .primary()
+                                    .small()
+                                    .label(if wanted { "换成这个密码" } else { "换成这个密码并打开" })
+                                    .on_click(cx.listener(|this, _, _, cx| this.take_p2p_password(cx))),
+                            )
+                            .when(!wanted, |d| {
+                                d.child(Button::new("p2p-pw-cancel").ghost().small().label("取消").on_click(cx.listener(|this, _, _, cx| {
+                                    this.asking_p2p_pw = false;
+                                    cx.notify();
+                                })))
+                            }),
+                    )
+                    .child(match self.p2p_pw_error {
+                        Some(why) => div().text_sm().text_color(theme.danger).child(why),
+                        None => div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child("可以自己改，至少 8 个字符，要有字母和数字。换了以后，其他设备要重新输入密码。"),
+                    }),
+            )
+        } else {
+            g
+        };
+        let row = if self.editing_p2p_server {
+            v_flex()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(Input::new(&self.p2p_server).w(px(260.)))
+                        .child(
+                            Button::new("p2p-server-save")
+                                .primary()
+                                .small()
+                                .label("保存")
+                                .on_click(cx.listener(|this, _, _, cx| this.save_p2p_server(cx))),
+                        )
+                        .child(Button::new("p2p-server-cancel").ghost().small().label("取消").on_click(cx.listener(|this, _, _, cx| {
+                            this.editing_p2p_server = false;
+                            cx.notify();
+                        }))),
+                )
+                .child(match self.p2p_server_error {
+                    Some(why) => div().text_sm().text_color(theme.danger).child(why),
+                    None => div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child("域名或 IP。连不上时自动用公共服务器"),
+                })
+        } else {
+            v_flex()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(div().text_sm().child(if server.is_empty() { "iroh 公共服务器".to_string() } else { server }))
+                        .child(
+                            Button::new("p2p-server-edit")
+                                .label("修改")
+                                .ghost()
+                                .small()
+                                .on_click(cx.listener(|this, _, window, cx| this.edit_p2p_server(window, cx))),
+                        ),
+                )
+                .children(works.map(|w| {
+                    let lines = match w {
+                        None => vec![(theme.muted_foreground, "正在检查…".to_string())],
+                        Some(all) => all
+                            .into_iter()
+                            .map(|(at, works)| match works {
+                                Ok(()) => (theme.success, format!("✓ {at} 可以用")),
+                                Err(why) => (theme.danger, format!("{at}：{why}")),
+                            })
+                            .collect(),
+                    };
+                    v_flex().children(lines.into_iter().map(|(color, text)| div().text_sm().text_color(color).child(text)))
+                }))
+        };
+        let g = g.when_some(code, |g, code| {
+            let (copied, link) = (code.to_string(), code.link());
+            let picture = crate::qr::qr(&link);
+            let code = h_flex()
+                .gap_1()
+                .child(div().font_family(theme.mono_font_family.clone()).text_lg().child(code.to_string()))
+                .child(Button::new("p2p-code-copy").icon(IconName::Copy).ghost().small().tooltip("复制").on_click(cx.listener(
+                    move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copied.clone())),
+                )))
+                .child(
+                    Button::new("p2p-code-new")
+                        .icon(IconName::RefreshCw)
+                        .label("更换")
+                        .ghost()
+                        .small()
+                        .tooltip("旧的设备码不能再用")
+                        .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.new_code(cx)))),
+                );
+            let browser = h_flex().gap_4().children(picture).child(
+                v_flex()
+                    .gap_2()
+                    .items_start()
+                    .child(div().text_sm().child("手机扫一扫，输入密码就能控制，不用安装"))
+                    .child(
+                        Button::new("p2p-link-copy")
+                            .icon(IconName::Copy)
+                            .label("复制网页链接")
+                            .small()
+                            .tooltip("在别的电脑的浏览器里打开")
+                            .on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(link.clone())))),
+                    ),
+            );
+            g.child(info_row("设备码", code, false, &theme))
+                .child(info_row("网页", browser, false, &theme))
+                .child(info_row("服务器", row, false, &theme))
+        });
+        v_flex().gap_2().child(section("外网直连", &theme)).child(g).into_any_element()
     }
 
     /// 网页控制: the switch, and where to go with a browser while it is on.

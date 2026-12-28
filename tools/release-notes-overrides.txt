@@ -71,3 +71,4 @@ d146ed3 chore(release): PR #26 的整理提交
 70b7fe3 chore(release): PR #26 的整理提交
 a316b81 chore(release): PR #26 的整理提交
 ec63b7f perf(mac): HEVC 局部更新按实测码率在区域包和整幅画面之间切换，比整幅编码贵太多时就改用整幅
+4fccc9d chore(release): 在 1.1.1 里已经以 db3cb60 发布

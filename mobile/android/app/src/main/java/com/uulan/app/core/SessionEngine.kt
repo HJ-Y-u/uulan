@@ -9,6 +9,8 @@ import android.graphics.ColorSpace
 import android.hardware.display.DisplayManager
 import android.media.MediaFormat
 import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.net.wifi.WifiManager
@@ -31,6 +33,7 @@ import com.uulan.app.media.VideoDecoder
 import com.uulan.app.model.AddressParser
 import com.uulan.app.model.AppConfig
 import com.uulan.app.model.DiscoveredHost
+import com.uulan.app.model.EndpointParseResult
 import com.uulan.app.model.MobileControlPrefs
 import com.uulan.app.model.MobilePrefsStore
 import com.uulan.app.model.RemoteCombo
@@ -44,6 +47,7 @@ import com.uulan.app.model.StatsSnapshot
 import com.uulan.app.model.StreamSettings
 import com.uulan.app.model.TransferItem
 import com.uulan.app.model.UiConfig
+import com.uulan.app.model.remembering
 import com.uulan.app.service.FileTransferService
 import com.uulan.app.service.SessionService
 import com.uulan.app.service.WifiLatency
@@ -187,7 +191,8 @@ class SessionEngine private constructor(context: Context) {
     init {
         scope.launch {
             runCatching {
-                UulanNative.init(appContext.filesDir.absolutePath, downloadDir.absolutePath)
+                UulanNative.init(appContext, appContext.filesDir.absolutePath, downloadDir.absolutePath)
+                watchNetwork()
                 cleanStagedSendFiles()
                 val loadedRaw = AppConfig.fromJsonString(UulanNative.configLoad())
                 val codecs = DeviceCodecs.inspect()
@@ -201,6 +206,53 @@ class SessionEngine private constructor(context: Context) {
             }
         }
     }
+
+    /** Tells the core (外网直连) whenever the phone changes networks: it isn't let see that itself. */
+    private fun watchNetwork() {
+        val cm = appContext.getSystemService(ConnectivityManager::class.java) ?: return
+        cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+            private var pastVpn = 0L
+            private var told: List<Any?>? = null
+
+            private fun tell(network: Network, addresses: Any?) {
+                val now = listOf(network, pastVpn, addresses)
+                if (now == told) return
+                told = now
+                UulanNative.networkChanged(pastVpn)
+            }
+
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                val vpn = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                pastVpn = if (vpn) underVpn(cm)?.networkHandle ?: 0L else 0L
+                tell(network, told?.takeIf { it[0] == network }?.get(2))
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, link: LinkProperties) =
+                tell(network, link.linkAddresses.toSet())
+        })
+    }
+
+    /** The network that a VPN itself uses: Wi-Fi before mobile data, as the system does. */
+    @Suppress("DEPRECATION")
+    private fun underVpn(cm: ConnectivityManager): Network? = cm.allNetworks
+        .mapNotNull { n -> cm.getNetworkCapabilities(n)?.let { n to it } }
+        .filter { (_, c) ->
+            c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+                c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        }
+        .minByOrNull { (_, c) -> if (c.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) 1 else 0 }
+        ?.first
+
+    /** What was typed or kept: an address or a 设备码 (then without its spaces). Null: neither. */
+    fun parseTarget(raw: String): EndpointParseResult? = when (val code = UulanNative.deviceCode(raw)) {
+        null -> AddressParser.parseHostPort(raw)
+        "" -> null
+        else -> EndpointParseResult(code.replace(" ", ""), SavedHost.DEFAULT_PORT)
+    }
+
+    /** The way back: how it is shown. */
+    fun targetLabel(addr: String, port: Int): String = UulanNative.deviceCode(addr)?.takeIf { it.isNotEmpty() }
+        ?: if (port == SavedHost.DEFAULT_PORT) addr else "$addr:$port"
 
     fun refreshDiscovery() {
         if (_state.value.discovering) return
@@ -410,8 +462,11 @@ class SessionEngine private constructor(context: Context) {
         presetSettings: StreamSettings? = null,
         secondScreen: SecondScreenState? = null,
     ) {
-        val parsed = AddressParser.parseHostPort(rawAddr) ?: run {
-            _state.update { it.copy(connectError = "地址格式无效，请使用 IP 或 IP:端口") }
+        val parsed = parseTarget(rawAddr) ?: run {
+            val code = UulanNative.deviceCode(rawAddr) != null
+            _state.update {
+                it.copy(connectError = if (code) "设备码不对，请检查有没有输错" else "地址格式无效，请使用 IP、IP:端口或设备码")
+            }
             return
         }
         if (password.isEmpty()) {
@@ -495,6 +550,7 @@ class SessionEngine private constructor(context: Context) {
                         password = if (rememberPassword) password else "",
                         displayId = if (secondScreen != null) displayId else info.displayId,
                         os = info.hostOs,
+                        id = info.hostId,
                     )
                     val newConfig = _state.value.config.copy(settings = settings, hosts = updatedHosts)
                     saveConfig(newConfig)
@@ -1103,6 +1159,7 @@ class SessionEngine private constructor(context: Context) {
                         password = savedPasswordFor(current.host, current.port),
                         displayId = if (targetScreen != null) savedDisplayFor(current.host, current.port) else newInfo.displayId,
                         os = newInfo.hostOs,
+                        id = newInfo.hostId,
                     )
                     saveConfig(_state.value.config.copy(settings = targetSettings, hosts = updatedHosts))
                     installSession(
@@ -1672,7 +1729,8 @@ class SessionEngine private constructor(context: Context) {
         val vid = activeViewerId
         if (vid == 0L) return false
         if (fileConnected) return true
-        val err = UulanNative.viewerFileConnect(vid, sess.host, sess.port, sess.info.token)
+        val (ip, port) = sess.info.peerIp.ifBlank { sess.host } to sess.info.peerPort.takeIf { it > 0 }
+        val err = UulanNative.viewerFileConnect(vid, ip, port ?: sess.port, sess.info.token)
         return if (err == null) {
             fileConnected = true
             true
@@ -1807,6 +1865,7 @@ class SessionEngine private constructor(context: Context) {
         password: String,
         displayId: Int,
         os: Int,
+        id: String,
     ): List<SavedHost> {
         val nowSec = System.currentTimeMillis() / 1000L
         val entry = SavedHost(
@@ -1817,8 +1876,9 @@ class SessionEngine private constructor(context: Context) {
             displayId = displayId,
             lastUsed = nowSec,
             os = os,
+            id = id,
         )
-        return listOf(entry) + existing.filterNot { it.addr == host && it.port == port }.take(19)
+        return existing.remembering(entry)
     }
 
     companion object {

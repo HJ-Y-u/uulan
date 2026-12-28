@@ -45,7 +45,6 @@ import com.uulan.app.BuildConfig
 import com.uulan.app.core.AppUpdate
 import com.uulan.app.core.MainUiState
 import com.uulan.app.core.SessionEngine
-import com.uulan.app.model.AddressParser
 import com.uulan.app.model.ConnectionPreset
 import com.uulan.app.model.DiscoveredHost
 import com.uulan.app.model.DisplayInfo
@@ -53,6 +52,7 @@ import com.uulan.app.model.SavedHost
 import com.uulan.app.model.SecondScreenLabels
 import com.uulan.app.model.SecondScreenState
 import com.uulan.app.model.StreamSettings
+import com.uulan.app.model.savedAs
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
@@ -242,7 +242,7 @@ fun DevicesTab(
                         if (uiState.discovered.isEmpty()) {
                             BasicComponent(
                                 title = if (uiState.discovering) "正在搜索局域网内的 uulan 设备…" else "未发现局域网设备",
-                                summary = "请确认被控端已打开「允许被控」并处于同一局域网，下拉刷新或点击右上角手动连接",
+                                summary = "对方要打开「允许被控」。不在同一个局域网时，用下面的设备码连接",
                                 startAction = {
                                     Icon(
                                         painter = rememberSymbolPainter(MiuixIcons.Symbol.SearchDevice),
@@ -255,21 +255,20 @@ fun DevicesTab(
                             )
                         } else {
                             uiState.discovered.forEach { host ->
+                                val saved = uiState.config.hosts.savedAs(host)
                                 DiscoveredHostRow(
                                     host = host,
-                                    hasSavedPassword = engine.savedPasswordFor(host.addr, host.port).isNotEmpty(),
+                                    hasSavedPassword = !saved?.password.isNullOrEmpty(),
                                     asScreen = "${host.addr}:${host.port}" in prefs.screenOf,
                                     onClick = {
                                         val native = host.primaryDisplaySize
-                                        val savedDisp = uiState.config.hosts
-                                            .firstOrNull { it.addr == host.addr && it.port == host.port }?.displayId ?: 0
                                         pendingTarget = ConnectTarget(
                                             endpoint = if (host.port == SavedHost.DEFAULT_PORT) host.addr else "${host.addr}:${host.port}",
                                             title = host.name.ifBlank { host.addr },
                                             osLabel = host.osLabel,
-                                            savedPassword = engine.savedPasswordFor(host.addr, host.port),
+                                            savedPassword = saved?.password.orEmpty(),
                                             displays = host.displays,
-                                            initialDisplayId = savedDisp,
+                                            initialDisplayId = saved?.displayId ?: 0,
                                             nativeWidth = native?.first ?: 0,
                                             nativeHeight = native?.second ?: 0,
                                             noSecondScreen = noSecondScreen(host.secondScreen),
@@ -285,7 +284,7 @@ fun DevicesTab(
 
             item(key = "manual_quick") {
                 CenteredColumn {
-                    SmallTitle(text = "快速直连")
+                    SmallTitle(text = "手动连接")
                     Card(
                         modifier = Modifier.fillMaxWidth(),
                         insideMargin = PaddingValues(14.dp),
@@ -297,14 +296,14 @@ fun DevicesTab(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "输入 IP 或 IP:端口直连",
+                                    text = "输入 IP 或设备码",
                                     fontSize = 15.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = MiuixTheme.colorScheme.onSurface,
                                 )
                                 Spacer(Modifier.height(2.dp))
                                 Text(
-                                    text = "默认端口 ${SavedHost.DEFAULT_PORT}，支持局域网与子网直连",
+                                    text = "设备码在对方「本机」页的「外网直连」里",
                                     fontSize = 12.sp,
                                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                                 )
@@ -315,7 +314,7 @@ fun DevicesTab(
                                 colors = ButtonDefaults.buttonColorsPrimary(),
                             ) {
                                 Text(
-                                    text = "输入地址",
+                                    text = "输入",
                                     style = MiuixTheme.textStyles.button,
                                     color = MiuixTheme.colorScheme.onPrimary,
                                 )
@@ -332,14 +331,14 @@ fun DevicesTab(
                         SmallTitle(text = "最近连接")
                         Card(modifier = Modifier.fillMaxWidth()) {
                             uiState.config.hosts.forEach { saved ->
-                                val endpoint = if (saved.port == SavedHost.DEFAULT_PORT) saved.addr else "${saved.addr}:${saved.port}"
+                                val endpoint = engine.targetLabel(saved.addr, saved.port)
                                 val osText = when (saved.os) {
                                     1 -> "Windows"
                                     0 -> "macOS"
                                     else -> "未知系统"
                                 }
                                 BasicComponent(
-                                    title = saved.name.ifBlank { saved.addr },
+                                    title = saved.name.ifBlank { endpoint },
                                     summary = "$endpoint · $osText" + (if (saved.password.isNotEmpty()) " · 已记住密码" else "") +
                                         if ("${saved.addr}:${saved.port}" in prefs.screenOf) " · 上次当副屏" else "",
                                     startAction = {
@@ -368,7 +367,7 @@ fun DevicesTab(
                                         val native = discMatch?.primaryDisplaySize
                                         pendingTarget = ConnectTarget(
                                             endpoint = endpoint,
-                                            title = saved.name.ifBlank { saved.addr },
+                                            title = saved.name.ifBlank { endpoint },
                                             osLabel = osText,
                                             savedPassword = saved.password,
                                             displays = discMatch?.displays.orEmpty(),
@@ -390,6 +389,7 @@ fun DevicesTab(
     // Manual IP / IP:Port Dialog
     if (showManualDialog) {
         ManualConnectDialog(
+            engine = engine,
             savedHosts = uiState.config.hosts,
             connecting = uiState.connecting,
             labels = labels,
@@ -414,7 +414,7 @@ fun DevicesTab(
             target = target,
             connecting = uiState.connecting,
             labels = labels,
-            wasScreen = AddressParser.parseHostPort(target.endpoint)?.let { "${it.host}:${it.port}" in prefs.screenOf } == true,
+            wasScreen = engine.parseTarget(target.endpoint)?.let { "${it.host}:${it.port}" in prefs.screenOf } == true,
             onDismiss = { pendingTarget = null },
             onConnect = { password, rememberPwd, displayId, nativeW, nativeH, asScreen ->
                 pendingTarget = null
@@ -672,6 +672,7 @@ private fun ConnectPasswordDialog(
 
 @Composable
 private fun ManualConnectDialog(
+    engine: SessionEngine,
     savedHosts: List<SavedHost>,
     connecting: Boolean,
     labels: SecondScreenLabels,
@@ -682,17 +683,15 @@ private fun ManualConnectDialog(
     var asScreen by remember { mutableStateOf(savedHosts.firstOrNull()?.let { wasScreen("${it.addr}:${it.port}") } == true) }
     var address by remember {
         val first = savedHosts.firstOrNull()
-        mutableStateOf(
-            if (first == null) "" else if (first.port == SavedHost.DEFAULT_PORT) first.addr else "${first.addr}:${first.port}",
-        )
+        mutableStateOf(if (first == null) "" else engine.targetLabel(first.addr, first.port))
     }
     var password by remember { mutableStateOf(savedHosts.firstOrNull()?.password.orEmpty()) }
     var rememberPwd by remember { mutableStateOf(true) }
     var showPwd by remember { mutableStateOf(false) }
 
     WindowDialog(
-        title = "手动连接设备",
-        summary = "输入局域网 IP 或 IP:端口（默认 ${SavedHost.DEFAULT_PORT}）",
+        title = "手动连接",
+        summary = "不在同一个局域网时用设备码",
         show = true,
         onDismissRequest = onDismiss,
     ) {
@@ -702,7 +701,7 @@ private fun ManualConnectDialog(
                 value = address,
                 onValueChange = { next ->
                     address = next
-                    val parsed = AddressParser.parseHostPort(next)
+                    val parsed = engine.parseTarget(next)
                     if (parsed != null) {
                         val matched = savedHosts.firstOrNull { it.addr == parsed.host && it.port == parsed.port }
                         if (matched != null && matched.password.isNotEmpty()) {
@@ -710,7 +709,7 @@ private fun ManualConnectDialog(
                         }
                     }
                 },
-                label = "例如 192.168.1.20 或 192.168.1.20:47800",
+                label = "对方的 IP 或设备码",
                 useLabelAsPlaceholder = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                 modifier = Modifier.fillMaxWidth(),

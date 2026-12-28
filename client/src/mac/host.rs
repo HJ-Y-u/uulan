@@ -1406,6 +1406,7 @@ fn start_with(
 /// back on can't fail on a busy port).
 pub fn stop() {
     WEB.off();
+    let _ = set_p2p(None);
     if let Some(s) = SERVER.lock().unwrap().as_ref() {
         s.set_enabled(false);
     }
@@ -1416,6 +1417,12 @@ pub fn set_web(on: bool) -> anyhow::Result<Option<u16>> {
     let Some(server) = SERVER.lock().unwrap().clone() else { return Ok(None) };
     let dir = uulan_core::config::data_dir().unwrap_or_else(std::env::temp_dir);
     WEB.set(&server, on, &dir)
+}
+
+/// The door for viewers from other networks, while the host is on.
+pub fn set_p2p(code: Option<&uulan_core::code::Code>) -> anyhow::Result<()> {
+    let Some(server) = SERVER.lock().unwrap().clone() else { return Ok(()) };
+    server.set_p2p(code)
 }
 
 pub fn disconnect() {

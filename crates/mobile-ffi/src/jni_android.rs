@@ -137,12 +137,44 @@ fn throw_runtime(env: &mut JNIEnv, msg: &str) {
 pub extern "system" fn Java_com_uulan_app_core_UulanNative_init(
     mut env: JNIEnv,
     _class: JClass,
+    context: JObject,
     data_dir: JString,
     download_dir: JString,
 ) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if let (Ok(vm), Ok(context)) = (env.get_java_vm(), env.new_global_ref(&context)) {
+            // SAFETY: the reference is never let go of.
+            unsafe { uulan_p2p::on_android(vm.get_java_vm_pointer().cast(), context.as_obj().as_raw().cast()) };
+            std::mem::forget(context);
+        }
+    });
     let d = jstr_to_string(&mut env, &data_dir);
     let dl = jstr_to_string(&mut env, &download_dir);
     mobile_init_impl(&d, &dl);
+}
+
+/// The phone is on another network (`uulan_p2p::network_changed`).
+#[no_mangle]
+pub extern "system" fn Java_com_uulan_app_core_UulanNative_networkChanged(_env: JNIEnv, _class: JClass, network: jlong) {
+    uulan_p2p::network_changed(network as u64);
+}
+
+/// What was typed, if it is a 设备码: the way to show it (without the spaces: the address to keep).
+/// "": it was meant to be one, but isn't; null: something else.
+#[no_mangle]
+pub extern "system" fn Java_com_uulan_app_core_UulanNative_deviceCode<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass,
+    typed: JString<'a>,
+) -> jni::sys::jstring {
+    use uulan_core::code::Code;
+    let typed = jstr_to_string(&mut env, &typed);
+    match Code::parse(&typed) {
+        Some(code) => new_jstring(&mut env, &code.to_string()),
+        None if Code::mistyped(&typed) => new_jstring(&mut env, ""),
+        None => std::ptr::null_mut(),
+    }
 }
 
 #[no_mangle]

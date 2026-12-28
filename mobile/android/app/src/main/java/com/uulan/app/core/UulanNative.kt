@@ -70,7 +70,17 @@ object UulanNative {
     const val BUTTON_X1 = 3
     const val BUTTON_X2 = 4
 
-    @JvmStatic external fun init(dataDir: String, downloadDir: String)
+    /** [context]: the app's own. */
+    @JvmStatic external fun init(context: android.content.Context, dataDir: String, downloadDir: String)
+
+    /**
+     * The phone is on another network. [network]: the handle of the one to use past a VPN, 0 without
+     * one (外网直连: a VPN's address isn't where the other computer can reach this phone).
+     */
+    @JvmStatic external fun networkChanged(network: Long)
+
+    /** [typed] as a 设备码 is shown; "": it was meant to be one, but is wrong; null: something else. */
+    @JvmStatic external fun deviceCode(typed: String): String?
 
     @JvmStatic external fun discover(port: Int, savedJson: String?, timeoutMs: Int): String
 

@@ -19,6 +19,8 @@ import com.uulan.app.model.SessionInfo
 import com.uulan.app.model.StreamSettings
 import com.uulan.app.model.TransferItem
 import com.uulan.app.model.UiConfig
+import com.uulan.app.model.remembering
+import com.uulan.app.model.savedAs
 import com.uulan.app.ui.noSecondScreen
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -230,5 +232,23 @@ class ModelsSerializationTest {
         )
         assertTrue(json.getBoolean("cursor_in_video"))
         assertFalse(base.cursorInVideo)
+    }
+
+    /** The same computer at home, by its 设备码 and at its next address: kept once. */
+    @Test
+    fun oneComputerInSeveralPlaces() {
+        val at = SavedHost(addr = "192.168.1.20", name = "pc", password = "a", id = "d1")
+        val other = SavedHost(addr = "192.168.1.30", name = "pc", password = "b", id = "d2")
+        val old = SavedHost(addr = "192.168.1.40", name = "old", password = "c")
+        val byCode = at.copy(addr = "482915073613", password = "d")
+        val hosts = listOf(at, other, old).remembering(byCode)
+        assertEquals(listOf(byCode, other, old), hosts)
+        assertEquals(byCode, SavedHost.fromJson(byCode.toJson()))
+
+        fun found(addr: String, id: String) = DiscoveredHost(addr, SavedHost.DEFAULT_PORT, 2, "pc", 1, id = id)
+        assertEquals(byCode, hosts.savedAs(found("192.168.1.50", "d1")))
+        assertEquals(old, hosts.savedAs(found("192.168.1.40", "d3")))
+        // Another computer where one was: not that one's password.
+        assertNull(hosts.savedAs(found("192.168.1.30", "d3")))
     }
 }

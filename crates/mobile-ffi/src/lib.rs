@@ -603,7 +603,9 @@ pub(crate) fn net_info_impl(s: &NetSession) -> String {
         "host_id": i.host_id,
         "host_os": i.host_os,
         "caps": i.caps,
+        // (What to connect to for files: 外网直连 has an address of its own for the session.)
         "peer_ip": i.addr.ip().to_string(),
+        "peer_port": i.addr.port(),
         "tcp_fd": s.tcp_fd,
     })
     .to_string()

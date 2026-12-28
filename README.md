@@ -3,7 +3,7 @@
 [![release](https://img.shields.io/github/v/release/jizizr/uulan)](https://github.com/jizizr/uulan/releases/latest)
 [![license](https://img.shields.io/github/license/jizizr/uulan)](LICENSE)
 
-uulan 是局域网内使用的低延迟远程桌面，支持 Windows 和 macOS 互相控制，另有 Android、iOS 和浏览器控制端。设备之间直接连接，不需要服务器和账号。核心用 Rust 编写，画面的采集、编解码和显示由 GPU 完成。
+uulan 是低延迟远程桌面，主要在局域网内使用，支持 Windows 和 macOS 互相控制，另有 Android、iOS 和浏览器控制端。设备之间直接连接，不需要服务器和账号。核心用 Rust 编写，画面的采集、编解码和显示由 GPU 完成。
 
 [安装](#安装) · [使用说明](docs/guide.md) · [性能和原理](docs/performance.md) · [编译](#编译)
 
@@ -49,9 +49,10 @@ uulan 是局域网内使用的低延迟远程桌面，支持 Windows 和 macOS �
 | 键盘和鼠标 | 光标在控制端本地绘制；游戏模式发送鼠标相对位移；Windows 和 Mac 互控时 Ctrl 与 ⌘ 默认互换 |
 | 剪贴板和文件 | 双向同步文本、图片和文件；拖放发送文件和文件夹，浏览并下载对方的文件 |
 | 声音 | 传输被控端系统声音，48 kHz 立体声 |
+| 异地连接 | 初步支持：在被控端打开「允许从外网直连」，或两端安装 Tailscale，见[不在同一个局域网](docs/guide.md#不在同一个局域网) |
 | 锁屏和 UAC | Windows 安装系统服务后，可以操作锁屏、登录界面和 UAC 弹窗 |
 | 无显示器 | 被控端没有可用显示器时，自动创建虚拟显示器 |
-| 浏览器控制 | 在浏览器中打开被控端提供的网页进行控制，使用 WebCodecs 解码 |
+| 浏览器控制 | 扫描被控端的二维码即可在浏览器中控制，不在同一个局域网也可以；使用 WebCodecs 解码 |
 
 各项功能的条件和限制见[使用说明](docs/guide.md#功能一览)。
 
@@ -82,7 +83,7 @@ uulan 192.168.1.20 --password 123456 --fps 120
 默认使用 TCP 47800、UDP 47801（媒体）和 UDP 47802（设备发现）；浏览器控制另用 TCP 和 UDP 47803。快捷键、命令行参数和文件位置见[使用说明](docs/guide.md)。
 
 > [!WARNING]
-> 连接未加密，密码、画面、输入和文件均为明文传输；知道密码的人可以操作被控端，并读取其登录用户的文件。请只在可信的局域网中使用，不要将端口映射到公网。
+> 知道密码的人可以操作被控端，并读取其登录用户的文件，不要将端口映射到公网。两端均为新版时，连接使用 SPAKE2 和 AES-256-GCM 加密；对方是旧版或使用浏览器控制时不加密，请只在可信的局域网中使用。
 
 ## 架构
 

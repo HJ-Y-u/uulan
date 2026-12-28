@@ -7,27 +7,38 @@
 
 pub mod audio;
 pub mod clip_watch;
+pub mod code;
 pub mod config;
 pub mod device;
 pub mod keymap;
+pub mod known;
+mod crypt;
 pub mod discovery;
+pub mod fec;
 pub mod files;
 pub mod headless;
 pub mod net;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod opus;
 pub mod overlay;
+pub mod password;
 pub mod placement;
 pub mod proto;
 pub mod regions;
 pub mod second_screen;
+pub mod secure;
 pub mod session;
 pub mod session_ui;
 #[cfg(feature = "pictures")]
 pub mod srgb;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod testlink;
 pub mod tunnel;
 pub mod update;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm;
 pub mod wetype;
+pub mod wire;
 pub mod work;
 
 use std::sync::OnceLock;

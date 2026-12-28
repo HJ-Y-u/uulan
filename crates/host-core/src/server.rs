@@ -9,8 +9,8 @@ use crate::udp::Udp;
 use crate::{log, reason};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
-use std::net::{SocketAddr, TcpListener, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use uulan_core::proto::*;
@@ -36,6 +36,8 @@ pub struct Options {
     pub telemetry_log: Option<std::path::PathBuf>,
     /// The file that keeps where each second screen was on this computer's desktop (None: not kept).
     pub second_screens: Option<std::path::PathBuf>,
+    /// As if every viewer came over the internet (tests).
+    pub outside: bool,
 }
 
 impl Default for Options {
@@ -49,6 +51,7 @@ impl Default for Options {
             discovery: true,
             telemetry_log: None,
             second_screens: None,
+            outside: false,
         }
     }
 }
@@ -79,6 +82,29 @@ struct Held {
     going: Option<Arc<Over>>,
 }
 
+/// What a tunnel on this computer is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Through {
+    /// A web page's: the web gateway (crates/web).
+    Web,
+    /// 外网直连 (crates/p2p).
+    Door,
+}
+
+/// The viewer at the other end of a tunnel.
+#[derive(Clone)]
+pub(crate) struct Behind {
+    pub at: SocketAddr,
+    pub how: Through,
+    /// It comes over the internet, at the time.
+    pub outside: Arc<AtomicBool>,
+}
+
+/// An address of the open internet.
+pub(crate) fn is_public(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(ip) if uulan_core::discovery::is_public(ip))
+}
+
 pub struct Server {
     pub opts: Options,
     pub host: Arc<dyn Host>,
@@ -91,11 +117,14 @@ pub struct Server {
     off_reason: Mutex<String>,
     current: Mutex<Option<Arc<Session>>>,
     /// Viewers that come through a tunnel on this computer (`tunnel`): the tunnel's end of the
-    /// connection, and where the viewer is.
-    tunnels: Mutex<HashMap<SocketAddr, SocketAddr>>,
+    /// connection, and who it is.
+    tunnels: Mutex<HashMap<SocketAddr, Behind>>,
+    pub(crate) doorway: crate::door::Doorway,
     /// Whether the newest session has let go of everything.
     last: Mutex<Option<Arc<Over>>>,
     held: Mutex<Held>,
+    pub(crate) guesses: Mutex<crate::guess::Guesses>,
+    waiting: Arc<AtomicUsize>,
     on_status: Mutex<Option<StatusFn>>,
     pub(crate) tlog: Option<Arc<TelemetryLog>>,
 }
@@ -120,8 +149,11 @@ impl Server {
             off_reason: Mutex::new(reason::host_off(who)),
             current: Mutex::new(None),
             tunnels: Mutex::default(),
+            doorway: Default::default(),
             last: Mutex::new(None),
             held: Mutex::default(),
+            guesses: Mutex::default(),
+            waiting: Arc::default(),
             on_status: Mutex::new(None),
             tlog: opts.telemetry_log.clone().map(TelemetryLog::open),
             opts: Options { port: tcp_port, ..opts },
@@ -143,8 +175,10 @@ impl Server {
                         .spawn(move || session::refuse_off(stream, &why));
                     continue;
                 }
+                // More than a few that don't say who they are: somebody is filling the host up.
+                let Some(waiting) = Waiting::new(&s.waiting) else { continue };
                 let s = s.clone();
-                let _ = std::thread::Builder::new().name("host-session".into()).spawn(move || session::run(s, stream));
+                let _ = std::thread::Builder::new().name("host-session".into()).spawn(move || session::run(s, stream, waiting));
             }
         })?;
         if let Some(t) = &server.tlog {
@@ -169,13 +203,18 @@ impl Server {
     /// Connections from `local`, a port of this computer, are really `viewer`'s: a web page, which can't
     /// open them itself (the web gateway, crates/web). Until the value returned is dropped.
     pub fn tunnel(self: &Arc<Self>, local: SocketAddr, viewer: SocketAddr) -> Tunnel {
+        let outside = Arc::new(AtomicBool::new(is_public(viewer.ip())));
+        self.tunnel_through(local, Behind { at: viewer, how: Through::Web, outside })
+    }
+
+    pub(crate) fn tunnel_through(self: &Arc<Self>, local: SocketAddr, viewer: Behind) -> Tunnel {
         self.tunnels.lock().unwrap().insert(local, viewer);
         Tunnel { server: self.clone(), local }
     }
 
     /// The viewer behind a connection from `peer`, if that is a tunnel.
-    pub(crate) fn behind(&self, peer: SocketAddr) -> Option<SocketAddr> {
-        self.tunnels.lock().unwrap().get(&peer).copied()
+    pub(crate) fn behind(&self, peer: SocketAddr) -> Option<Behind> {
+        self.tunnels.lock().unwrap().get(&peer).cloned()
     }
 
     pub(crate) fn current(&self) -> Option<Arc<Session>> {
@@ -286,6 +325,15 @@ impl Server {
         }
     }
 
+    pub(crate) fn password(&self) -> Vec<u8> {
+        self.password.lock().unwrap().as_bytes().to_vec()
+    }
+
+    /// Good enough for viewers through the door.
+    pub(crate) fn password_is_good(&self) -> bool {
+        uulan_core::password::check(&self.password.lock().unwrap(), true).is_ok()
+    }
+
     pub fn password_matches(&self, pw: &[u8]) -> bool {
         crate::hello::constant_time_eq(pw, self.password.lock().unwrap().as_bytes())
     }
@@ -348,6 +396,24 @@ impl Server {
     }
 }
 
+/// A connection that hasn't shown the password yet.
+pub(crate) struct Waiting(Arc<AtomicUsize>);
+
+impl Waiting {
+    const MOST: usize = 32;
+
+    fn new(count: &Arc<AtomicUsize>) -> Option<Waiting> {
+        let w = Waiting(count.clone());
+        (count.fetch_add(1, Relaxed) < Self::MOST).then_some(w)
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
+
 /// See [`Server::tunnel`].
 pub struct Tunnel {
     server: Arc<Server>,
@@ -387,6 +453,10 @@ fn start_discovery(server: &Arc<Server>, port: u16, tcp_port: u16) -> Result<()>
             let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
             let mut r = Reader::new(&buf[..n]);
             if r.u16() != Some(MAGIC) || r.u8() != Some(D_REQUEST) || !enabled.load(Relaxed) {
+                continue;
+            }
+            // Not for the open internet: it says a lot about this computer, to whoever asks.
+            if matches!(from, SocketAddr::V4(a) if uulan_core::discovery::is_public(*a.ip())) {
                 continue;
             }
             let _ = sock.send_to(&discovery_reply(&*host, tcp_port), from);

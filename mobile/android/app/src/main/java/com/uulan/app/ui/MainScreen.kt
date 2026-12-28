@@ -86,7 +86,7 @@ fun MainScreen(
                             IconButton(onClick = { showManualDialog = true }) {
                                 Icon(
                                     painter = rememberSymbolPainter(MiuixIcons.Symbol.Add),
-                                    contentDescription = "手动输入 IP",
+                                    contentDescription = "输入 IP 或设备码",
                                     modifier = Modifier.size(22.dp),
                                 )
                             }

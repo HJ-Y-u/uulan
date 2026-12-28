@@ -52,6 +52,9 @@ fn main() {
         os: Some(OS_MAC),
         ..Default::default()
     });
+    cfg.host.p2p_code = "482915073613".into();
+    // Known by its code only.
+    cfg.hosts.push(SavedHost { addr: "100000000008".into(), port: 47800, name: "办公室".into(), password: "123456".into(), ..Default::default() });
     cfg.hosts.push(SavedHost {
         addr: "192.168.1.30".into(),
         port: 47800,
@@ -75,6 +78,7 @@ fn main() {
         id: String::new(),
     }];
     let state = cx.update(|cx| cx.new(|cx| AppState::new_offline(platform, cfg, found, cx)));
+    cx.update(|cx| state.update(cx, |s, _| s.with_door = vec![("100000000008".into(), 47800)]));
     let (handle, _) = cx
         .update(|cx| {
             gpui_kit::open_window(
@@ -112,6 +116,23 @@ fn main() {
         println!("{path}");
     }
     }
+
+    // 外网直连 is further down: a window that shows it all.
+    cx.update(|cx| state.update(cx, |s, _| (s.page, s.cfg.host.p2p) = (Page::Host, true)));
+    let tall = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds { origin: Default::default(), size: size(px(1000.), px(1500.)) })),
+        focus: false,
+        show: false,
+        ..Default::default()
+    };
+    let (far, _) = cx.update(|cx| gpui_kit::open_window(tall, cx, |window, cx| cx.new(|cx| MainView::new(state.clone(), window, cx)))).expect("open window");
+    for (appearance, mode) in [(Appearance::Dark, "dark"), (Appearance::Light, "light")] {
+        cx.update(|cx| uulan_ui::theme_apply(appearance, cx));
+        cx.run_until_parked();
+        cx.update_window(far, |_, window, cx| window.render_frame(cx)).unwrap();
+        cx.capture_screenshot(far).expect("offscreen rendering").save(format!("{out}/ui-host-far-{mode}.png")).expect("save png");
+    }
+    cx.update(|cx| state.update(cx, |s, _| (s.page, s.cfg.host.p2p) = (Page::About, false)));
 
     // 副屏: the two ways to start (and one computer to update), 允许被控 off, a password asked for
     // again, and in use.
@@ -213,6 +234,49 @@ fn main() {
         cx.update_window(tall, |_, window, cx| window.render_frame(cx)).unwrap();
         let img = cx.capture_screenshot(tall).expect("offscreen rendering");
         let path = format!("{out}/ui-host-web-{name}-dark.png");
+        img.save(&path).expect("save png");
+        println!("{path}");
+    }
+
+    // 外网直连: with a password as easy as this it asks for a better one first, and changes nothing until
+    // that is agreed to. And a server of the person's own for it: typed, saved, found not to work.
+    cx.update_window(tall, |_, window, cx| window.click("pw-cancel", cx)).unwrap();
+    for name in ["asks", "paused", "on", "server-edit", "server-bad"] {
+        let (click, password, on) = match name {
+            "asks" => (Some("host-p2p"), "735102", false),
+            // (Switched on by a version that didn't ask.)
+            "paused" => (None, "735102", true),
+            "on" => (Some("p2p-pw-take"), "", true),
+            _ => (None, "", true),
+        };
+        if let Some(id) = click {
+            cx.update_window(tall, |_, window, cx| window.click(id, cx)).unwrap();
+        }
+        if name == "paused" {
+            cx.update(|cx| state.update(cx, |s, _| s.cfg.host.p2p = true));
+        }
+        let now = cx.update(|cx| state.read(cx).cfg.host.clone());
+        assert_eq!(now.p2p, on, "{name}");
+        assert!(now.password == password || password.is_empty() && uulan_core::password::check(&now.password, true).is_ok(), "{name}");
+        cx.update_window(tall, |_, window, cx| {
+            tall_view.update(cx, |v, cx| match name {
+                "asks" | "paused" | "on" => cx.notify(),
+                "server-edit" => v.edit_p2p_server(window, cx),
+                _ => {
+                    v.save_p2p_server(cx);
+                    state.update(cx, |s, _| {
+                        s.cfg.host.p2p_server = "https://uulan.example.com".into();
+                        let tried = [("192.0.2.1:8443", Ok(())), ("relay.example.com", Err("连不上，请检查地址、端口和证书"))];
+                        s.p2p_server_works = Some(Some(tried.map(|(at, works)| (at.to_string(), works)).into()));
+                    });
+                }
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(tall, |_, window, cx| window.render_frame(cx)).unwrap();
+        let img = cx.capture_screenshot(tall).expect("offscreen rendering");
+        let path = format!("{out}/ui-host-p2p-{name}-dark.png");
         img.save(&path).expect("save png");
         println!("{path}");
     }
