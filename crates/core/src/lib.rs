@@ -22,6 +22,7 @@ pub mod net;
 pub mod opus;
 pub mod overlay;
 pub mod password;
+pub mod pc_keyboard;
 pub mod placement;
 pub mod proto;
 pub mod regions;
