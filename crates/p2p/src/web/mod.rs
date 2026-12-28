@@ -11,7 +11,7 @@ mod hub;
 mod peer;
 mod plan;
 
-use crate::{card, servers, stun, Inside, Straight};
+use crate::{card, notes, servers, stun, Inside, Straight};
 use anyhow::{anyhow, Context as _, Result};
 use bytes::Bytes;
 use hub::{Hub, Sock};
@@ -28,7 +28,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::AbortHandle;
 use tokio::time::{interval, sleep, timeout};
 
@@ -52,6 +52,8 @@ struct Says {
     #[serde(default)]
     own: Vec<SocketAddr>,
     #[serde(default)]
+    lines: Vec<Vec<SocketAddr>>,
+    #[serde(default)]
     seen: Vec<SocketAddr>,
     #[serde(default)]
     now: usize,
@@ -62,6 +64,9 @@ struct Says {
     /// Its IPv6 addresses.
     #[serde(default)]
     six: Vec<SocketAddr>,
+    /// It looks no longer, and that is what it noted. (It asks nothing then.)
+    #[serde(default)]
+    over: Option<String>,
 }
 
 /// What it hears.
@@ -80,9 +85,13 @@ struct Hears<'a> {
     /// `plan::Plan`.
     own: Vec<Vec<SocketAddr>>,
     new: (usize, Vec<SocketAddr>),
-    tcp: bool,
+    also: (usize, Vec<SocketAddr>),
     within: u64,
     last: bool,
+    /// Servers that tell addresses, for the next round: more than a page knows of.
+    stun: Vec<SocketAddr>,
+    /// Whether `Says::over` is understood here.
+    over: bool,
 }
 
 /// The key that both make from the 设备码's.
@@ -133,7 +142,7 @@ impl Drop for Pages {
 
 /// (On the runtime.) `key`, `ep`: the door's. `own`: the servers besides iroh's.
 pub fn open(key: &[u8; 32], ep: Endpoint, own: watch::Receiver<Vec<RelayUrl>>, ways: Straight, inside: Arc<dyn Inside>) -> Result<Pages> {
-    let host = Arc::new(Host { hub: Hub::new(inside)?, ep, ways, words: Words::new(key), talks: Mutex::default(), always: Mutex::default(), any: Mutex::default() });
+    let host = Arc::new(Host { hub: Hub::new(inside)?, ep, ways, words: Words::new(key), talks: Mutex::default(), always: Mutex::default() });
     let name = SecretKey::from_bytes(&derived(key, b"door"));
     Ok(Pages(tokio::spawn(host.everywhere(name, own)).abort_handle()))
 }
@@ -142,6 +151,10 @@ struct Talk {
     number: u32,
     at: Instant,
     answer: Option<Vec<u8>>,
+    mind: Arc<tokio::sync::Mutex<plan::Mind>>,
+    /// What the page noted, once it is over.
+    over: Option<String>,
+    ends: Arc<Notify>,
 }
 
 struct Host {
@@ -151,8 +164,6 @@ struct Host {
     words: Words,
     talks: Mutex<HashMap<EndpointId, Talk>>,
     always: Mutex<Option<Always>>,
-    /// `Plan::any`, for the page that was told to come again.
-    any: Mutex<Option<(Instant, plan::Seen)>>,
 }
 
 /// Sockets that are there all the time, for the ways that need no looking for.
@@ -245,9 +256,15 @@ impl Host {
     }
 
     fn said(self: &Arc<Self>, page: EndpointId, b: &[u8], tx: &mpsc::Sender<(EndpointId, Vec<u8>)>) {
-        let Some(says) = self.words.open(ASKED, &page, b).and_then(|b| serde_json::from_slice::<Says>(&b).ok()) else { return };
+        let Some(mut says) = self.words.open(ASKED, &page, b).and_then(|b| serde_json::from_slice::<Says>(&b).ok()) else { return };
         let mut talks = self.talks.lock().unwrap();
-        talks.retain(|_, t| t.at.elapsed() < TALK);
+        if let Some(over) = says.over.take() {
+            if let Some(t) = talks.get_mut(&page) {
+                t.over = Some(over);
+                t.ends.notify_one();
+            }
+            return;
+        }
         if let Some(t) = talks.get_mut(&page).filter(|t| t.number >= says.number) {
             t.at = Instant::now();
             if let Some(a) = t.answer.clone().filter(|_| t.number == says.number) {
@@ -258,39 +275,72 @@ impl Host {
         if talks.len() >= TALKS && !talks.contains_key(&page) {
             return;
         }
-        let (host, tx, number) = (self.clone(), tx.clone(), says.number);
+        let t = talks.entry(page).or_insert_with(|| {
+            let (mind, ends) = (plan::Mind::new(), Arc::<Notify>::default());
+            let (ep, notes) = (self.ep.clone(), mind.notes.clone());
+            tokio::task::spawn_blocking(move || notes.who(&ep));
+            tokio::spawn(self.clone().until_over(page, mind.notes.clone(), ends.clone()));
+            Talk { number: 0, at: Instant::now(), answer: None, mind: Arc::new(mind.into()), over: None, ends }
+        });
+        (t.number, t.at, t.answer) = (says.number, Instant::now(), None);
+        let (host, tx, number, mind) = (self.clone(), tx.clone(), says.number, t.mind.clone());
         // (What was tried before stays until it is over: it may just have worked.)
         tokio::spawn(async move {
-            let (answer, plan) = host.answer(says).await;
+            let round = says.round;
+            let mut mind = mind.lock_owned().await;
+            let (answer, plan) = host.answer(says, &mut mind).await;
+            let notes = mind.notes.clone();
+            drop(mind);
             let Ok(sealed) = serde_json::to_vec(&answer).map_err(Into::into).and_then(|b| host.words.seal(SAID, &page, b)) else { return };
             if let Some(t) = host.talks.lock().unwrap().get_mut(&page).filter(|t| t.number == number) {
                 t.answer = Some(sealed.clone());
             }
             let _ = tx.send((page, sealed)).await;
             // The sockets are open as long as the page may be trying them.
-            sleep(plan.within + Duration::from_secs(4)).await;
+            sleep(plan.within).await;
+            if !plan.held.is_empty() {
+                let heard = plan.held.iter().filter(|s| s.heard.load(std::sync::atomic::Ordering::Relaxed)).count();
+                notes.add(format!("round {round}: the page was heard on {heard} of the {} socket(s)", plan.held.len()));
+            }
+            sleep(Duration::from_secs(4)).await;
         });
-        talks.insert(page, Talk { number, at: Instant::now(), answer: None });
     }
 
-    async fn answer(&self, mut says: Says) -> (Hears<'_>, plan::Plan) {
+    /// Then there is something for the log.
+    async fn until_over(self: Arc<Self>, page: EndpointId, notes: Arc<notes::Notes>, ends: Arc<Notify>) {
+        loop {
+            tokio::select! {
+                () = ends.notified() => break,
+                () = sleep(Duration::from_secs(1)) => {}
+            }
+            if self.talks.lock().unwrap().get(&page).is_none_or(|t| t.at.elapsed() > TALK) {
+                break;
+            }
+        }
+        let theirs = self.talks.lock().unwrap().remove(&page).and_then(|t| t.over);
+        let theirs = theirs.map_or("\n  the page said nothing more".into(), |t| format!("\n  the page:{}", notes::theirs(t.as_bytes())));
+        self.hub.inside.log(&format!("web: a page looked for a way here:{}{theirs}", notes.all()));
+    }
+
+    async fn answer(&self, mut says: Says, mind: &mut plan::Mind) -> (Hears<'_>, plan::Plan) {
         let (here, six) = self.always();
         says.own.truncate(64);
         says.seen.truncate(128);
+        says.lines.truncate(16);
+        says.lines.iter_mut().for_each(|l| l.truncate(8));
         // Over IPv6 both ask at once: that opens the routers.
         if let Some((s, _)) = &six {
             for to in says.six.iter().filter(|a| global(a)).take(4) {
                 s.send(&crate::punch::packet(crate::punch::THIS, None), *to).await;
             }
         }
-        let ports = says.ports.map_or(1024..=u16::MAX, |(a, b)| a.clamp(1024, u16::MAX - 4096)..=b.max(a.saturating_add(4096)));
-        let page = plan::Page { own: says.own, seen: says.seen, now: says.now, ip: says.ip, ports };
-        let any = self.any.lock().unwrap().take().filter(|(at, _)| at.elapsed() < Duration::from_secs(5)).map(|(_, any)| any);
-        let mut plan = plan::round(&self.hub, &self.ep, &page, says.round, any).await;
-        if let Some(any) = plan.any.take() {
-            *self.any.lock().unwrap() = Some((Instant::now(), any));
+        if says.round == 0 {
+            let six = six.as_ref().map(|(_, a)| *a);
+            mind.notes.add(format!("a page asks to come in; IPv6: {} here, {} there; to be had without looking: {}", notes::some(six.as_slice()), notes::some(&says.six), notes::some(&here)));
         }
-        self.hub.inside.log(&format!("web: a page looks for a way here, round {}: {}", says.round, plan.how));
+        let ports = says.ports.map_or(1024..=u16::MAX, |(a, b)| a.clamp(1024, u16::MAX - 4096)..=b.max(a.saturating_add(4096)));
+        let page = plan::Page { own: says.own, lines: says.lines, seen: says.seen, now: says.now, ip: says.ip, ports };
+        let mut plan = plan::round(&self.hub, &self.ep, &page, says.round, mind).await;
         let answer = Hears {
             number: says.number,
             more: plan.more,
@@ -301,9 +351,11 @@ impl Host {
             six: six.map(|(_, at)| at).into_iter().collect(),
             own: std::mem::take(&mut plan.own),
             new: std::mem::take(&mut plan.new),
-            tcp: plan.tcp,
+            also: std::mem::take(&mut plan.also),
             within: plan.within.as_millis() as u64,
             last: plan.last,
+            stun: stun::servers(&self.ep).await,
+            over: true,
         };
         (answer, plan)
     }

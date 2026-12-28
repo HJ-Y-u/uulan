@@ -10,6 +10,7 @@
 
 mod card;
 mod names;
+mod notes;
 mod ports;
 mod punch;
 mod servers;
@@ -22,7 +23,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use iroh::endpoint::transports::{FourTuple, PathSelection, PathSelectionContext, PathSelector};
 use iroh::endpoint::{presets, ConnectOptions, Connection, Controller, ControllerFactory, Incoming, QuicTransportConfig, RecvStream, SendStream};
 use iroh::dns::DnsResolver;
+use iroh::defaults::prod::default_relay_map;
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr, Watcher};
+use notes::Notes;
 use std::any::Any;
 use std::collections::HashMap;
 use std::future::Future;
@@ -302,21 +305,46 @@ async fn until_straight(c: &Connection, within: Duration) -> Option<SocketAddr> 
 }
 
 /// How the network here is: found out while the two meet.
-fn how_it_is(ep: &Endpoint) -> JoinHandle<ports::Net> {
-    let ep = ep.clone();
-    tokio::spawn(async move { ports::here(&ep).await })
+fn how_it_is(ep: &Endpoint, notes: &Arc<Notes>) -> JoinHandle<ports::Net> {
+    let (ep, notes) = (ep.clone(), notes.clone());
+    tokio::spawn(async move {
+        // (It asks the system: that may take a moment.)
+        let (ep2, notes2) = (ep.clone(), notes.clone());
+        tokio::task::spawn_blocking(move || notes2.who(&ep2));
+        ports::here(&ep, &notes).await
+    })
 }
 
 /// Waits for a straight way, and looks for one where iroh can't (see `punch`). `net`: how the network
-/// here is. Err: how the networks are.
-async fn look(ep: &Endpoint, c: &Connection, viewer: bool, net: JoinHandle<ports::Net>) -> Result<(SocketAddr, punch::Keep), String> {
-    let (hole, how) = (Mutex::default(), Mutex::default());
+/// here is. With what the other end goes on to say.
+async fn look(ep: &Endpoint, c: &Connection, viewer: bool, net: JoinHandle<ports::Net>, notes: &Arc<Notes>) -> (Option<(SocketAddr, punch::Keep)>, punch::Hears) {
+    let (hears, holes) = (punch::Hears::new(c), Mutex::default());
+    let search = punch::Search { ep, c, viewer, hears: &hears, notes, holes: &holes };
     let there = tokio::select! {
         there = until_straight(c, FIND) => there,
         // (Without IPv4 it's all iroh's.)
-        Ok(()) = punch::through(ep, c, viewer, net, &hole, &how) => straight(c),
+        Ok(()) = search.through(net) => straight(c),
     };
-    there.map(punch::keep).ok_or_else(|| how.into_inner().unwrap())
+    let found = there.map(punch::keep);
+    match &found {
+        Some((real, keep)) => notes.add(format!("straight to {real}, {}; {}", keep.by(), paths(c))),
+        None => notes.add(format!("no straight way; {}", c.close_reason().map_or(paths(c), |e| format!("closed: {e:#}")))),
+    }
+    (found, hears)
+}
+
+/// For the log: those iroh has to the other end.
+fn paths(c: &Connection) -> String {
+    let one = |p: &iroh::endpoint::Path| {
+        let to = match p.remote_addr() {
+            TransportAddr::Relay(url) => format!("server {}", servers::shown(url)),
+            TransportAddr::Ip(a) => a.to_string(),
+            other => format!("{other:?}"),
+        };
+        format!("{to} {} ms", p.rtt().as_millis())
+    };
+    let all: Vec<_> = c.paths().iter().map(|p| one(&p)).collect();
+    format!("iroh's ways: {}", all.join(", "))
 }
 
 /// How a connection goes, looked at all the time (`watch`).
@@ -552,20 +580,30 @@ async fn let_in(ep: &Endpoint, i: Incoming, inside: &Arc<dyn Inside>) -> Result<
     let files = first.alpns().is_some_and(|mut a| a.any(|a| a.is_ok_and(|a| a == FILES)));
     let alpn = if files { FILES } else { SESSION };
     let config = ep.create_server_config_builder(vec![alpn.to_vec()]).set_transport_config(transport(alpn)).build();
-    let net = (!files).then(|| how_it_is(ep));
+    let notes = Notes::new();
+    let net = (!files).then(|| how_it_is(ep, &notes));
     // (A viewer tries several times at once.)
     let Ok(c) = tokio::time::timeout(MEET, i.accept_with(Arc::new(config))?).await.context("no handshake")? else { return Ok(()) };
-    // (For files there is a way already.)
-    let found = match net {
-        None => until_straight(&c, LOST).await.map(punch::keep).ok_or_else(String::new),
-        Some(net) => look(ep, &c, false, net).await,
-    };
-    let (viewer, _keep) = match found {
-        Ok(found) => found,
-        Err(how) => {
-            c.close(1u32.into(), b"no straight way");
-            anyhow::ensure!(how.is_empty(), "no straight way to a viewer: {how}");
-            return Ok(());
+    notes.add(format!("a viewer asks to come in; {}", paths(&c)));
+    let (viewer, _keep) = match net {
+        // (For files there is a way already.)
+        None => match until_straight(&c, LOST).await {
+            Some(there) => punch::keep(there),
+            None => return Ok(c.close(1u32.into(), b"no straight way")),
+        },
+        Some(net) => {
+            let (found, hears) = look(ep, &c, false, net, &notes).await;
+            let Some(found) = found else {
+                let theirs = punch::swap(&c, &hears, &notes).await;
+                c.close(1u32.into(), b"no straight way");
+                bail!("no straight way to a viewer:{}{theirs}", notes.all());
+            };
+            let (c, inside) = (c.clone(), inside.clone());
+            tokio::spawn(async move {
+                let theirs = punch::swap(&c, &hears, &notes).await;
+                inside.log(&format!("p2p: a viewer is in:{}{theirs}", notes.all()));
+            });
+            found
         }
     };
     let going = watch(c.clone(), viewer);
@@ -619,6 +657,8 @@ pub struct Way {
     pub there: SocketAddr,
     /// How long finding it took.
     pub took: Duration,
+    /// How it was found, for the log.
+    pub how: String,
     c: Connection,
     _end: oneshot::Sender<()>,
 }
@@ -626,34 +666,47 @@ pub struct Way {
 impl Way {
     /// To the computer whose door is `id`, met at `server` (`Door::address`) or at iroh's.
     pub fn find(id: &str, server: &str) -> Result<Way> {
-        let mut to = EndpointAddr::new(id.parse::<EndpointId>().map_err(|e| anyhow!("{e:#}"))?);
+        let to = EndpointAddr::new(id.parse::<EndpointId>().map_err(|e| anyhow!("{e:#}"))?);
         let (irohs, own) = places(server)?;
-        if let Some(url) = irohs {
-            to = to.with_relay_url(url);
-        }
-        Way::to(to, viewer(Meet::Public), own)
+        // It is at one of iroh's. Which one, it may have said once; asking all of them at once takes no
+        // longer than that, and looking it up does.
+        let all = irohs.into_iter().chain(default_relay_map().urls::<Vec<_>>());
+        Way::to(all.fold(to, EndpointAddr::with_relay_url), viewer(Meet::Public), own)
     }
 
     fn to(to: EndpointAddr, from: impl Future<Output = Result<Own>>, own: Option<RelayUrl>) -> Result<Way> {
         let t0 = Instant::now();
         let (end, ended) = oneshot::channel::<()>();
         runtime().block_on(async {
+            let notes = Notes::new();
+            let why = |no: NoWay, notes: String| anyhow!("after {:.1?}:{notes}", t0.elapsed()).context(no);
             let usual = from.await?;
-            let net = how_it_is(&usual.ep);
-            let met = tokio::time::timeout(MEET, meet_somewhere(usual, to, own)).await;
-            let (own, to, c) = met.context(NoWay::NotThere)?.context(NoWay::NotThere)?;
-            let (there, keep) = match look(&own.ep, &c, true, net).await {
-                Ok(found) => found,
-                Err(how) => {
-                    c.close(1u32.into(), b"no straight way");
-                    bail!(anyhow!("after {:.1?}, {how}", t0.elapsed()).context(NoWay::NotStraight))
+            let net = how_it_is(&usual.ep, &notes);
+            let met = tokio::time::timeout(MEET, meet_somewhere(usual.clone(), to, own, &notes)).await;
+            let (own, to, c) = match met.context("no answer in time").flatten() {
+                Ok(met) => met,
+                Err(e) => {
+                    notes.add(format!("not met: {e:#}"));
+                    notes.who(&usual.ep);
+                    return Err(why(NoWay::NotThere, notes.all()));
                 }
             };
+            notes.add(format!("met; {}", paths(&c)));
+            let (found, hears) = look(&own.ep, &c, true, net, &notes).await;
+            let Some((there, keep)) = found else {
+                let theirs = punch::swap(&c, &hears, &notes).await;
+                c.close(1u32.into(), b"no straight way");
+                return Err(why(NoWay::NotStraight, notes.all() + &theirs));
+            };
+            let how = notes.all();
+            // (The host's log has this end's notes too.)
+            let c2 = c.clone();
+            tokio::spawn(async move { punch::swap(&c2, &hears, &notes).await });
             let Own { ep, used } = own;
             let ok = watch(c.clone(), there).ok;
             let l = TcpListener::bind(local()).await?;
             let s = udp()?;
-            let way = Way { tcp: l.local_addr()?, udp: s.local_addr()?, there, took: t0.elapsed(), c: c.clone(), _end: end };
+            let way = Way { tcp: l.local_addr()?, udp: s.local_addr()?, there, took: t0.elapsed(), how, c: c.clone(), _end: end };
             tokio::spawn(async move {
                 tokio::select! {
                     _ = ended => {}
@@ -677,18 +730,18 @@ impl Way {
 }
 
 /// Met at one's own server or at iroh's, wherever it is quicker: from where, to where, and the connection.
-async fn meet_somewhere(usual: Own, to: EndpointAddr, own: Option<RelayUrl>) -> Result<(Own, EndpointAddr, Connection)> {
+async fn meet_somewhere(usual: Own, to: EndpointAddr, own: Option<RelayUrl>, notes: &Notes) -> Result<(Own, EndpointAddr, Connection)> {
     let (id, names): (_, DnsResolver) = (to.id, usual.ep.dns_resolver()?.clone());
     let at_own = async {
         let own = own.context("no other server")?;
         let all = servers::behind(&names, &own).await.unwrap_or_else(|| vec![own]);
         let to = all.iter().cloned().fold(EndpointAddr::new(id), EndpointAddr::with_relay_url);
         let own = viewer(Meet::At(all)).await?;
-        let c = meet(&own.ep, &to).await?;
+        let c = meet(&own.ep, &to, notes).await?;
         anyhow::Ok((own, to, c))
     };
     let at_irohs = async {
-        let c = meet(&usual.ep, &to).await?;
+        let c = meet(&usual.ep, &to, notes).await?;
         anyhow::Ok((usual, to, c))
     };
     tokio::pin!(at_own, at_irohs);
@@ -705,19 +758,23 @@ async fn meet_somewhere(usual: Own, to: EndpointAddr, own: Option<RelayUrl>) -> 
 }
 
 /// A connection over the server, the quickest of several: one that lost packets asks again ever later.
-async fn meet(ep: &Endpoint, to: &EndpointAddr) -> Result<Connection> {
+async fn meet(ep: &Endpoint, to: &EndpointAddr, notes: &Notes) -> Result<Connection> {
     let t0 = Instant::now();
     let mut all = JoinSet::new();
     let mut next = tokio::time::interval(Duration::from_secs(3));
+    let at = notes::some(&to.relay_urls().map(servers::shown).collect::<Vec<_>>());
+    let mut times = 0;
     loop {
         tokio::select! {
             _ = next.tick() => {
+                times += 1;
+                notes.add(format!("asks for it at {at}{}", if times > 1 { ", again" } else { "" }));
                 let (ep, to) = (ep.clone(), to.clone());
                 all.spawn(async move { ep.connect(to, SESSION).await });
             }
             Some(one) = all.join_next() => match one? {
                 // (The question where it is may have got lost.)
-                Err(_) if !all.is_empty() || t0.elapsed() < Duration::from_secs(5) => {}
+                Err(e) if !all.is_empty() || t0.elapsed() < Duration::from_secs(5) => notes.add(format!("not at {at}: {e:#}")),
                 one => return Ok(one?),
             },
         }

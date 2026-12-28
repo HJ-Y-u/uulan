@@ -1,17 +1,22 @@
 //! A way over TCP, where none over UDP leads through: networks that let no UDP out, or change ports for
 //! UDP only. Both ends connect to each other from the port that they listen on, at the same time.
 //! iroh's packets go over it one after the other, so what gets lost holds the later ones up.
+//!
+//! Where one end's network gives a connection any port, the other opens its router for many of them, all
+//! from the one port there, and that end connects to it many times (as over UDP: see `punch`).
 
-use crate::punch::{fine, opened, say, some, Hears, Token};
+use crate::notes::{self, Notes};
+use crate::punch::{between, fine, ips, opened, pace, say, some, some_of, Hears, Token, HOPS};
 use crate::{card, stun};
 use anyhow::Result;
 use iroh::endpoint::Connection;
 use iroh::Endpoint;
 use netwatch::noq_udp::{RecvMeta, Transmit};
 use netwatch::Detour;
+use std::collections::BTreeMap;
 use std::io::{self, IoSliceMut};
-use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Mutex;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
@@ -31,10 +36,18 @@ const SERVERS: [(&str, u16); 5] = [
 ];
 /// Until two of them have.
 const ASKED: Duration = Duration::from_millis(1500);
-/// Both have the other's address: until they are connected.
-const WITHIN: Duration = Duration::from_millis(3500);
+/// Both have the other's address: until they are connected. (Who hears nothing asks again after a second.)
+const WITHIN: Duration = Duration::from_millis(2500);
 /// Where a network counts its ports: so many of the next ones.
 const NEXT: u16 = 8;
+/// Where they may be any: ports that are opened for them, and connections of that end. One gets through
+/// 9 of 10 times.
+pub const OPENED: usize = 1024;
+const MANY: usize = 128;
+/// An answer takes no longer.
+const ANSWERS: Duration = Duration::from_millis(700);
+/// Of the addresses that end may be on, so many.
+const ON: usize = 8;
 /// Waiting to be sent, at most: what comes then is lost, as in a router.
 pub const QUEUE: usize = 128;
 /// Longer ones aren't iroh's, nor a browser's.
@@ -46,6 +59,8 @@ pub struct Port {
     listens: TcpSocket,
     pub port: u16,
     pub seen: Vec<SocketAddr>,
+    /// Else: each connection has another one, on these.
+    pub any: Vec<IpAddr>,
     _open: Vec<TcpStream>,
 }
 
@@ -62,7 +77,7 @@ pub fn socket(port: u16) -> io::Result<TcpSocket> {
     Ok(s)
 }
 
-pub async fn port(ep: &Endpoint) -> Result<Port> {
+pub async fn port(ep: &Endpoint, notes: &Notes) -> Result<Port> {
     let listens = socket(0)?;
     let port = listens.local_addr()?.port();
     let names = ep.dns_resolver()?.clone();
@@ -72,13 +87,14 @@ pub async fn port(ep: &Endpoint) -> Result<Port> {
         all.spawn(async move {
             let ip = names.lookup_ipv4(host, ASKED).await.ok()?.next()?;
             let mut s = socket(port).ok()?.connect((ip, at).into()).await.ok()?;
-            Some((stun::over_tcp(&mut s).await?, s))
+            Some((host, stun::over_tcp(&mut s).await?, s))
         });
     }
-    let (mut seen, mut open) = (Vec::new(), Vec::new());
+    let (mut seen, mut open, mut by) = (Vec::new(), Vec::new(), Vec::new());
     let _ = timeout(ASKED, async {
         while let Some(one) = all.join_next().await {
-            let Ok(Some((addr, s))) = one else { continue };
+            let Ok(Some((host, addr, s))) = one else { continue };
+            by.push(format!("{addr} by {host}"));
             seen.push(addr);
             open.push(s);
             if seen.len() == 2 {
@@ -87,7 +103,12 @@ pub async fn port(ep: &Endpoint) -> Result<Port> {
         }
     })
     .await;
-    Ok(Port { listens, port, seen: next(seen), _open: open })
+    let all = ips(&seen);
+    let seen = next(seen);
+    let any = if seen.is_empty() { all } else { Vec::new() };
+    let changes = if any.is_empty() { "" } else { ": its port changes" };
+    notes.add(format!("TCP: port {port} is seen as {}{changes}", notes::some(&by)));
+    Ok(Port { listens, port, seen, any, _open: open })
 }
 
 /// Where the next connection comes from, going by those.
@@ -98,29 +119,45 @@ fn next(mut seen: Vec<SocketAddr>) -> Vec<SocketAddr> {
         [a, b] if a.ip() == b.ip() && b.port() - a.port() <= NEXT => {
             (1..=NEXT).filter_map(|n| Some(SocketAddr::new(b.ip(), b.port().checked_add(n)?))).collect()
         }
-        [a, b] if a.ip() == b.ip() => Vec::new(),
+        // (On several addresses it is one port everywhere, or any.)
+        [a, b] if a.port() != b.port() => Vec::new(),
         _ => seen,
     }
 }
 
-/// u8 3, u8 round, 12 bytes token, u8 count, then the addresses (IPv4, u16 port, big-endian).
-fn message(round: u8, token: &Token, seen: &[SocketAddr]) -> Vec<u8> {
-    let mut m = [&[3, round], &token[..], &[seen.len() as u8]].concat();
-    for a in seen {
+/// Where a connection of an end comes from: from (one of) those, or from any port of these addresses.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct From {
+    seen: Vec<SocketAddr>,
+    any: Vec<IpAddr>,
+}
+
+/// u8 3, u8 try, 12 bytes token, u8 count, then the addresses (IPv4, u16 port, big-endian); u8 count,
+/// then those (IPv4) on which it may be any port.
+fn message(n: u8, token: &Token, from: &From) -> Vec<u8> {
+    let mut m = [&[3, n], &token[..], &[from.seen.len() as u8]].concat();
+    for a in &from.seen {
         let SocketAddr::V4(a) = a else { continue };
         m.extend(a.ip().octets());
         m.extend(a.port().to_be_bytes());
     }
+    m.push(from.any.len() as u8);
+    for ip in &from.any {
+        let IpAddr::V4(ip) = ip else { continue };
+        m.extend(ip.octets());
+    }
     m
 }
 
-fn read(m: &[u8], round: u8) -> Option<(Token, Vec<SocketAddr>)> {
-    let (&[3, r], rest) = m.split_first_chunk()? else { return None };
+fn read(m: &[u8], n: u8) -> Option<(Token, From)> {
+    let (&[3, this], rest) = m.split_first_chunk()? else { return None };
     let (&token, rest) = rest.split_first_chunk()?;
-    let (&n, rest) = rest.split_first()?;
-    let addrs = rest.chunks_exact(6).take(n.min(NEXT as u8) as usize);
-    let addrs = addrs.map(|a| SocketAddr::from(([a[0], a[1], a[2], a[3]], u16::from_be_bytes([a[4], a[5]]))));
-    Some((token, addrs.filter(fine).collect())).filter(|_| r == round)
+    let (&count, rest) = rest.split_first()?;
+    let (addrs, rest) = rest.split_at_checked(6 * count as usize)?;
+    let seen = addrs.chunks_exact(6).take(NEXT as usize).map(|a| SocketAddr::from(([a[0], a[1], a[2], a[3]], u16::from_be_bytes([a[4], a[5]]))));
+    let any = rest.get(1..).unwrap_or_default().chunks_exact(4).take(ON).map(|a| IpAddr::from([a[0], a[1], a[2], a[3]]));
+    let any = any.filter(|ip| stun::public(&SocketAddr::new(*ip, 1024))).collect();
+    Some((token, From { seen: seen.filter(fine).collect(), any })).filter(|_| this == n)
 }
 
 /// Is the other end there? Each says the token it was given; then the viewer takes this connection.
@@ -135,55 +172,160 @@ async fn is_it(mut s: TcpStream, mine: Token, theirs: Token, viewer: bool) -> io
     Ok(s)
 }
 
-/// A connection straight to the other end. None: there is no way. `note`: for the log.
-pub async fn meet(ep: &Endpoint, c: &Connection, hears: &mut Hears<'_>, viewer: bool, round: u8, note: &impl Fn(String)) -> Result<Option<TcpStream>> {
-    let Port { listens, port, seen, _open } = port(ep).await?;
-    let mine: Token = some()?;
-    let message = message(round, &mine, &seen);
-    let (_, (theirs, to)) = tokio::try_join!(say(c, &message), hears.that(|m| read(m, round)))?;
-    note(format!(", over TCP {seen:?} here, {to:?} there"));
-    if seen.is_empty() && to.is_empty() {
-        return Ok(None);
+/// Connects from `port` (0: any) to `to`, where the other end does the same at the same time.
+/// `hops`: the first packet only opens the router here, and ends after so many.
+pub async fn connect(port: u16, to: SocketAddr, hops: Option<u32>) -> io::Result<TcpStream> {
+    let s = socket(port)?;
+    let sock = socket2::SockRef::from(&s).try_clone()?;
+    if let Some(hops) = hops {
+        sock.set_ttl_v4(hops)?;
     }
+    // (It is sent by then; the answer to one from there is to get there.)
+    let far = async {
+        sleep(Duration::from_millis(20)).await;
+        let _ = sock.set_ttl_v4(64);
+        drop(sock);
+        std::future::pending().await
+    };
+    let s = tokio::select! { s = s.connect(to) => s?, () = far => unreachable!() };
+    let _ = socket2::SockRef::from(&s).set_ttl_v4(64);
+    Ok(s)
+}
+
+/// Opens the router here for a connection from `to` to `port`, and takes it when it comes. After a second
+/// the system would send the packet again, and that one would get to the other end's router: many refuse
+/// it, and with that the one here closes. So until then it is taken back and another one sent. (To
+/// listen instead is no use: routers only let through what goes on from the packet that opened them.)
+pub async fn open(port: u16, to: SocketAddr, hops: u32) -> TcpStream {
+    const RESENT: Duration = Duration::from_millis(900);
+    loop {
+        let again = sleep(RESENT);
+        if let Ok(Ok(s)) = timeout(RESENT, connect(port, to, Some(hops))).await {
+            return s;
+        }
+        again.await;
+    }
+}
+
+/// `n` places where the other end's connections may come from.
+pub fn anywhere(ips: &[IpAddr], ports: impl Iterator<Item = u16>, n: usize) -> Vec<SocketAddr> {
+    let ports = some_of(ports).into_iter().take(n);
+    ports.enumerate().filter_map(|(i, p)| Some(SocketAddr::new(*ips.get(i % ips.len().max(1))?, p))).collect()
+}
+
+/// What this end does in a try.
+#[derive(Debug, PartialEq)]
+enum Part {
+    /// Both connect to the other's port from one's own, so many times.
+    Both(Vec<SocketAddr>),
+    /// The router here is opened for many ports.
+    Opens(Vec<IpAddr>),
+    /// Connects there from many ports.
+    Many(Vec<SocketAddr>),
+}
+
+fn part(here: &From, there: &From) -> Option<Part> {
+    // (One port for everybody; maybe on several addresses, but not counted ones.)
+    let one = |f: &From| !f.seen.is_empty() && ips(&f.seen).len() == f.seen.len();
+    Some(match (&here.any[..], &there.any[..]) {
+        ([], [_, ..]) if one(here) => Part::Opens(there.any.clone()),
+        ([_, ..], []) if one(there) => Part::Many(there.seen.clone()),
+        _ if there.seen.is_empty() && here.seen.is_empty() => return None,
+        _ => Part::Both(there.seen.clone()),
+    })
+}
+
+/// A connection straight to the other end, from this port here. None: there is no way. `ips`: where this
+/// network is seen over UDP. `n`: the how manieth try it is.
+pub async fn meet(c: &Connection, hears: &Hears, viewer: bool, n: u8, port: Port, ips: Vec<IpAddr>, notes: &Notes) -> Result<Option<TcpStream>> {
+    let Port { listens, port, mut seen, mut any, _open } = port;
+    let known = self::ips(&seen);
+    if !any.is_empty() {
+        any.extend(ips.into_iter().filter(|ip| !any.contains(ip)).collect::<Vec<_>>());
+        any.truncate(ON);
+    } else if known.len() > 1 {
+        let port = seen[0].port();
+        seen.extend(ips.into_iter().filter(|ip| !known.contains(ip)).map(|ip| SocketAddr::new(ip, port)));
+        seen.truncate(ON);
+    }
+    let (mine, here): (Token, _) = (some()?, From { seen, any });
+    let message = message(n, &mine, &here);
+    let (_, (theirs, there)) = tokio::try_join!(say(c, &message), hears.that(|m| read(m, n)))?;
+    let from = |f: &From| if f.seen.is_empty() { format!("any port of {}", notes::some(&f.any)) } else { notes::some(&f.seen) };
+    let of = format!("TCP, try {}: {} here, {} there", n + 1, from(&here), from(&there));
+    let Some(part) = part(&here, &there) else {
+        notes.add(format!("{of}: no use trying"));
+        return Ok(None);
+    };
     // One end's router first, as over UDP: the packet doesn't get to the other's, but the next one (a
     // second later) would.
-    let opens = viewer == (round % 2 == 0);
-    if !opens {
-        let _ = timeout(Duration::from_secs(1), hears.that(|m| opened(m, round))).await;
-    }
-    let connect = move |to: SocketAddr, first: bool| async move {
-        let s = socket(port)?;
-        let sock = socket2::SockRef::from(&s).try_clone()?;
-        if first {
-            sock.set_ttl_v4(crate::punch::HOPS[0])?;
-        }
-        let far = async {
-            sleep(Duration::from_millis(100)).await;
-            let _ = sock.set_ttl_v4(64);
-            std::future::pending().await
-        };
-        let s = tokio::select! { s = s.connect(to) => s?, () = far => unreachable!() };
-        let _ = socket2::SockRef::from(&s).set_ttl_v4(64);
-        is_it(s, mine, theirs, viewer).await
+    let opens = match part {
+        Part::Both(_) => viewer == (n % 2 == 0),
+        Part::Opens(_) => true,
+        Part::Many(_) => false,
     };
+    if !opens {
+        let _ = timeout(Duration::from_secs(1), hears.that(|m| opened(m, OPEN | n))).await;
+    }
+    let failed = Arc::new(Mutex::new(BTreeMap::<String, u32>::new()));
     let mut all = JoinSet::new();
-    for to in to {
+    let (many, any) = (matches!(part, Part::Opens(_)), matches!(part, Part::Many(_)));
+    let mut connects = |port: u16, to: SocketAddr, mut hops: Option<u32>| {
+        let failed = failed.clone();
         all.spawn(async move {
-            let mut first = opens;
             loop {
-                if let Ok(s) = connect(to, std::mem::take(&mut first)).await {
-                    return s;
+                let one = match hops.filter(|_| many) {
+                    Some(hops) => Ok(open(port, to, hops).await),
+                    // (No answer: from another port, then.)
+                    None if any => timeout(ANSWERS, connect(port, to, None)).await.unwrap_or_else(|e| Err(e.into())),
+                    None => connect(port, to, hops.take()).await,
+                };
+                let one = match one {
+                    Ok(s) => is_it(s, mine, theirs, viewer).await,
+                    Err(e) => Err(e),
+                };
+                match one {
+                    Ok(s) => return s,
+                    Err(e) => *failed.lock().unwrap().entry(e.kind().to_string()).or_default() += 1,
                 }
                 // (Refused, or too early.)
                 sleep(Duration::from_millis(200)).await;
             }
         });
-    }
+    };
+    let hops = opens.then_some(HOPS[n as usize % 2]);
+    let mut pace = pace();
+    let tries = match &part {
+        Part::Both(to) => {
+            to.iter().for_each(|to| connects(port, *to, hops));
+            to.len()
+        }
+        Part::Opens(ips) => {
+            let ips = &between(ips.clone(), n);
+            let all = anywhere(ips, 1024..=u16::MAX, OPENED * ips.len().min(2));
+            for (i, to) in all.iter().enumerate() {
+                connects(port, *to, hops);
+                if i % 16 == 15 {
+                    pace.tick().await;
+                }
+            }
+            all.len()
+        }
+        Part::Many(to) => {
+            for i in 0..MANY {
+                connects(0, to[i % to.len()], None);
+                if i % 16 == 15 {
+                    pace.tick().await;
+                }
+            }
+            MANY
+        }
+    };
     if opens {
         sleep(Duration::from_millis(20)).await;
-        say(c, &[2, round]).await?;
+        say(c, &[2, OPEN | n]).await?;
     }
-    let listens = listens.listen(16)?;
+    let listens = listens.listen(64)?;
     let met = async {
         loop {
             tokio::select! {
@@ -198,12 +340,23 @@ pub async fn meet(ep: &Endpoint, c: &Connection, hears: &mut Hears<'_>, viewer: 
             }
         }
     };
-    let Ok(mut s) = timeout(WITHIN, met).await else { return Ok(None) };
+    let met = timeout(WITHIN, met).await;
+    let how = if opens { "opened first" } else { "waited for the other" };
+    let failed: Vec<_> = failed.lock().unwrap().iter().map(|(e, n)| format!("{n} × {e}")).collect();
+    let end = match &met {
+        Ok(s) => format!("met {}", s.peer_addr()?),
+        Err(_) => "nothing got through".into(),
+    };
+    notes.add(format!("{of}, {tries} connection(s), {how}: {end}; failed: {}", notes::some(&failed)));
+    let Ok(mut s) = met else { return Ok(None) };
     if viewer && s.write_u8(1).await.is_err() {
         return Ok(None);
     }
     Ok(Some(s))
 }
+
+/// In what `opened` says: that it is a try over TCP, not a round over UDP.
+const OPEN: u8 = 0x40;
 
 /// The packets, each after its length (u16, big-endian).
 #[derive(Debug)]
@@ -288,12 +441,25 @@ mod tests {
         assert_eq!(next(vec![at(5002), at(5000)]), (5003..=5010).map(at).collect::<Vec<_>>());
         assert_eq!(next(vec![at(5000), at(25000)]), []);
         assert_eq!(next(vec![]), []);
-        let m = message(1, &[7; 12], &[at(5000), at(5001)]);
-        assert_eq!(read(&m, 1), Some(([7; 12], vec![at(5000), at(5001)])));
-        assert_eq!(read(&m, 2), None);
+        let one = From { seen: vec![at(5000), at(5001)], any: vec![] };
+        let any = From { seen: vec![], any: vec![at(0).ip()] };
+        for f in [&one, &any, &From::default()] {
+            let m = message(1, &[7; 12], f);
+            assert_eq!(read(&m, 1), Some(([7; 12], f.clone())));
+            assert_eq!(read(&m, 2), None);
+        }
+        // (Older versions don't say the last ones.)
+        let m = message(1, &[7; 12], &one);
+        assert_eq!(read(&m[..m.len() - 1], 1), Some(([7; 12], one.clone())));
         // Nobody is sent to a service, or to somewhere at home.
-        let m = message(1, &[7; 12], &[at(22), "192.168.0.1:5000".parse().unwrap()]);
-        assert_eq!(read(&m, 1), Some(([7; 12], vec![])));
+        let home: SocketAddr = "192.168.0.1:5000".parse().unwrap();
+        let m = message(1, &[7; 12], &From { seen: vec![at(22), home], any: vec![home.ip()] });
+        assert_eq!(read(&m, 1), Some(([7; 12], From::default())));
+        // One opens many, the other connects many times; both don't know: nothing.
+        let fixed = From { seen: vec![at(5000)], any: vec![] };
+        assert_eq!((part(&fixed, &any), part(&any, &fixed)), (Some(Part::Opens(any.any.clone())), Some(Part::Many(vec![at(5000)]))));
+        assert_eq!((part(&any, &any), part(&one, &fixed)), (None, Some(Part::Both(fixed.seen.clone()))));
+        assert!(anywhere(&any.any, 1024..=u16::MAX, OPENED).len() == OPENED && anywhere(&[], 1024..=u16::MAX, OPENED).is_empty());
     }
 
     #[tokio::test]
