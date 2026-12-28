@@ -15,6 +15,7 @@ pub mod files;
 pub mod headless;
 pub mod net;
 pub mod overlay;
+pub mod pc_keyboard;
 pub mod placement;
 pub mod proto;
 pub mod regions;
