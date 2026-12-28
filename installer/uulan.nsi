@@ -26,6 +26,8 @@
 Unicode true
 ManifestDPIAware true
 SetCompressor /SOLID lzma
+; MB: the whole exe in view (8 by default).
+SetCompressorDictSize 32
 RequestExecutionLevel admin
 
 !ifndef VERSION
