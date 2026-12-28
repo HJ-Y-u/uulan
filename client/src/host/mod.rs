@@ -31,9 +31,9 @@ mod worker;
 
 use crate::proto::*;
 use anyhow::Result;
-use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use uulan_core::logfile::{self, LogFile};
 use uulan_core::second_screen::{Peer, Side};
 
 pub struct HostOptions {
@@ -53,7 +53,7 @@ impl Default for HostOptions {
     }
 }
 
-static LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
+static LOG: Mutex<Option<LogFile>> = Mutex::new(None);
 
 /// This process is the system host (service.rs): SYSTEM in the user's session.
 static SYSTEM_MODE: AtomicBool = AtomicBool::new(false);
@@ -63,12 +63,9 @@ pub(crate) fn system_mode() -> bool {
 }
 
 pub fn log(msg: impl AsRef<str>) {
-    let line = format!("[{:10.3}] {}", crate::net::now_us() as f64 / 1e6, msg.as_ref());
-    eprintln!("{line}");
-    if let Ok(mut g) = LOG.lock() {
-        if let Some(f) = g.as_mut() {
-            let _ = writeln!(f, "{line}");
-        }
+    eprintln!("{}", msg.as_ref());
+    if let Some(f) = LOG.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        f.line(msg.as_ref());
     }
 }
 
@@ -79,22 +76,14 @@ fn open_log() {
 /// The service and the system host log to %ProgramData%\uulan (SYSTEM's %APPDATA% is buried
 /// in System32).
 pub(crate) fn open_log_at(path: &std::path::Path) {
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::rename(path, path.with_extension("old.log"));
-    if let Ok(f) = std::fs::File::create(path) {
-        *LOG.lock().unwrap() = Some(f);
-    }
+    let mut f = LogFile::open(path, logfile::TEXT);
+    f.line(&format!("---- uulan {}", env!("CARGO_PKG_VERSION")));
+    *LOG.lock().unwrap() = Some(f);
 }
 
 fn open_log_named(name: &str) {
     if let Ok(dir) = std::env::var("APPDATA") {
-        let dir = std::path::Path::new(&dir).join("uulan");
-        let _ = std::fs::create_dir_all(&dir);
-        if let Ok(f) = std::fs::File::create(dir.join(name)) {
-            *LOG.lock().unwrap() = Some(f);
-        }
+        open_log_at(&std::path::Path::new(&dir).join("uulan").join(name));
     }
 }
 

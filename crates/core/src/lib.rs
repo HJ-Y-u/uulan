@@ -17,6 +17,8 @@ pub mod discovery;
 pub mod fec;
 pub mod files;
 pub mod headless;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod logfile;
 pub mod net;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod opus;
@@ -46,7 +48,7 @@ use std::sync::OnceLock;
 
 static LOG_HOOK: OnceLock<fn(&str)> = OnceLock::new();
 
-/// Where diagnostic one-liners go (the Windows client writes them to client.log).
+/// Where diagnostic one-liners go (the Windows client writes them to client.log, the Mac to host.log).
 pub fn set_log_hook(f: fn(&str)) {
     let _ = LOG_HOOK.set(f);
 }
