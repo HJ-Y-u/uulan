@@ -238,12 +238,29 @@ fn main() {
         println!("{path}");
     }
 
-    // 外网直连, and a server of the person's own for it: typed, saved, found not to work.
-    cx.update_window(tall, |_, window, cx| window.click("host-p2p", cx)).unwrap();
-    for name in ["on", "server-edit", "server-bad"] {
+    // 外网直连: with a password as easy as this it asks for a better one first, and changes nothing until
+    // that is agreed to. And a server of the person's own for it: typed, saved, found not to work.
+    cx.update_window(tall, |_, window, cx| window.click("pw-cancel", cx)).unwrap();
+    for name in ["asks", "paused", "on", "server-edit", "server-bad"] {
+        let (click, password, on) = match name {
+            "asks" => (Some("host-p2p"), "735102", false),
+            // (Switched on by a version that didn't ask.)
+            "paused" => (None, "735102", true),
+            "on" => (Some("p2p-pw-take"), "", true),
+            _ => (None, "", true),
+        };
+        if let Some(id) = click {
+            cx.update_window(tall, |_, window, cx| window.click(id, cx)).unwrap();
+        }
+        if name == "paused" {
+            cx.update(|cx| state.update(cx, |s, _| s.cfg.host.p2p = true));
+        }
+        let now = cx.update(|cx| state.read(cx).cfg.host.clone());
+        assert_eq!(now.p2p, on, "{name}");
+        assert!(now.password == password || password.is_empty() && uulan_core::password::check(&now.password, true).is_ok(), "{name}");
         cx.update_window(tall, |_, window, cx| {
             tall_view.update(cx, |v, cx| match name {
-                "on" => {}
+                "asks" | "paused" | "on" => cx.notify(),
                 "server-edit" => v.edit_p2p_server(window, cx),
                 _ => {
                     v.save_p2p_server(cx);

@@ -810,6 +810,12 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream, waiting: crate::server
         log("not encrypted, from the open internet: rejected");
         return refuse(2, &reason::not_encrypted(who));
     }
+    // (The person was told on turning the door on, and asked for a better one. Said before it is
+    // tried: nobody out there gets to guess it.)
+    if door && !server.password_is_good() {
+        log(format!("the password is too easy for 外网直连: {viewer} turned away"));
+        return refuse(1, &reason::easy_password(who));
+    }
     if let Err(wait) = server.guesses.lock().unwrap().begin(from, public, Instant::now()) {
         log(format!("too many wrong passwords from {viewer}: {} s to wait", wait.as_secs()));
         return refuse(1, &reason::too_many_guesses(who, wait));

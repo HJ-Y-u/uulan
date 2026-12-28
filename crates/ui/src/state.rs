@@ -7,7 +7,8 @@ use futures::{channel::mpsc, StreamExt};
 use gpui_kit::*;
 use uulan_core::code::Code;
 use uulan_core::update::Update;
-use uulan_core::config::{new_password, unix_now, Config, SavedHost};
+use uulan_core::config::{unix_now, Config, SavedHost};
+use uulan_core::password;
 use uulan_core::discovery::{self, Found};
 use uulan_core::proto::DEFAULT_PORT;
 use uulan_core::second_screen::{Peer, Shown, Side};
@@ -257,6 +258,11 @@ pub struct AppState {
     _rx: Task<()>,
 }
 
+const EASY_PASSWORD: PermissionWarning = PermissionWarning {
+    short: "密码太简单，外网直连已暂停",
+    detail: "在「本机」页换一个更强的密码后恢复。",
+};
+
 /// The warning of a missing permission that has one.
 fn perm_warning(perms: &[Permission]) -> Option<PermissionWarning> {
     perms.iter().filter(|p| !p.granted).find_map(|p| p.warning)
@@ -453,7 +459,7 @@ impl AppState {
             self.host_start(cx);
         }
         self.watch_permissions(cx);
-        if self.permission_needed() {
+        if self.person_needed() {
             self.page = Page::Host;
         }
         if let Some(req) = launch.connect {
@@ -1086,9 +1092,23 @@ impl AppState {
         self.cfg.host.enabled && self.host().is_some_and(|h| h.permissions().iter().any(|p| p.required && !p.granted))
     }
 
-    /// 允许被控 is on but the host lacks something that breaks everyday use (Permission::warning).
+    /// The password isn't good enough for 外网直连. It is never changed without asking: the switch
+    /// asks for a better one first, and one from before this was checked is asked about on 本机
+    /// (until then the host lets nobody in that way).
+    pub fn password_is_easy(&self) -> bool {
+        password::check(&self.cfg.host.password, true).is_err()
+    }
+
+    /// 本机 has something to ask before others can connect as this computer's settings say.
+    pub fn person_needed(&self) -> bool {
+        self.permission_needed() || self.host_on && self.cfg.host.p2p && self.password_is_easy()
+    }
+
+    /// 允许被控 is on but the host lacks something that breaks everyday use (Permission::warning),
+    /// or 外网直连 waits for a better password.
     pub fn host_warning(&self) -> Option<PermissionWarning> {
-        self.perm_warning.filter(|_| self.host_on)
+        let easy = (self.cfg.host.p2p && self.password_is_easy()).then_some(EASY_PASSWORD);
+        self.perm_warning.or(easy).filter(|_| self.host_on)
     }
 
     /// Reads the permissions' warning again (the UI preview, after changing its fake host).
@@ -1142,7 +1162,7 @@ impl AppState {
     fn host_start(&mut self, cx: &mut Context<Self>) {
         let Some(h) = self.host() else { return };
         if self.cfg.host.password.is_empty() {
-            self.cfg.host.password = new_password();
+            self.cfg.host.password = password::random(self.cfg.host.p2p);
         }
         let tx = self.tx.clone();
         match h.start(
@@ -1173,7 +1193,7 @@ impl AppState {
             self.host_start(cx);
             self.cfg.host.enabled = self.host_on;
             // Turned on from the menu bar while a permission is missing: show what to allow.
-            if self.permission_needed() {
+            if self.person_needed() {
                 self.page = Page::Host;
                 let state = cx.entity();
                 cx.defer(move |cx| crate::view::open_main_window(&state, cx));
@@ -1245,10 +1265,10 @@ impl AppState {
     }
 
     pub fn host_new_password(&mut self, cx: &mut Context<Self>) {
-        self.host_set_password(&new_password(), cx);
+        self.host_set_password(&password::random(self.cfg.host.p2p), cx);
     }
 
-    /// A password the person chose (checked with `config::check_password`). The Windows system
+    /// A password the person chose (checked with `password::check`). The Windows system
     /// host takes it from the saved config.
     pub fn host_set_password(&mut self, pw: &str, cx: &mut Context<Self>) {
         self.cfg.host.password = pw.to_string();

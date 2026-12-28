@@ -660,19 +660,6 @@ fn path() -> Option<PathBuf> {
     Some(data_dir()?.join("config.json"))
 }
 
-/// A password the person chose for this host: 4 to 32 characters, without spaces at either end
-/// (dropped) or control characters. Ok: what to keep; Err: what to tell them.
-pub fn check_password(typed: &str) -> Result<&str, &'static str> {
-    let pw = typed.trim();
-    match pw.chars().count() {
-        0 => Err("密码不能为空"),
-        n if n < 4 => Err("密码至少要 4 个字符"),
-        n if n > 32 => Err("密码最多 32 个字符"),
-        _ if pw.chars().any(char::is_control) => Err("密码里不能有换行、制表符这类字符"),
-        _ => Ok(pw),
-    }
-}
-
 /// The address of the person's own server for 外网直连 as they typed it, https:// or not. Ok: what to
 /// keep ("": none, only iroh's are used); Err: what to tell them.
 pub fn check_server(typed: &str) -> Result<String, &'static str> {
@@ -702,14 +689,6 @@ pub fn own_code(server: String) -> Code {
         c.save();
     }
     c.host.code().expect("just made").met_at(server)
-}
-
-/// A random 6-digit password for a new host.
-pub fn new_password() -> String {
-    use std::hash::{BuildHasher, Hasher};
-    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
-    format!("{:06}", h.finish() % 1_000_000)
 }
 
 static CONFIG_LOCK: Mutex<()> = Mutex::new(());
@@ -872,18 +851,6 @@ mod tests {
         for bad in ["http://relay.example.com", "relay", "relay..com", "a.b:0", "a.b:x", "a.b/path", "a b.c", "u@a.b", "https://"] {
             assert!(check_server(bad).is_err(), "{bad}");
         }
-    }
-
-    #[test]
-    fn chosen_passwords() {
-        assert_eq!(check_password("  我的密码 1  "), Ok("我的密码 1"));
-        assert_eq!(check_password("abcd"), Ok("abcd"));
-        assert_eq!(check_password("   "), Err("密码不能为空"));
-        assert_eq!(check_password("abc"), Err("密码至少要 4 个字符"));
-        assert!(check_password(&"x".repeat(32)).is_ok());
-        assert_eq!(check_password(&"x".repeat(33)), Err("密码最多 32 个字符"));
-        assert!(check_password("ab\tcd").is_err());
-        assert!(check_password(&new_password()).is_ok());
     }
 
     #[test]

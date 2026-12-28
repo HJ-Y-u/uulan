@@ -329,6 +329,11 @@ impl Server {
         self.password.lock().unwrap().as_bytes().to_vec()
     }
 
+    /// Good enough for viewers through the door.
+    pub(crate) fn password_is_good(&self) -> bool {
+        uulan_core::password::check(&self.password.lock().unwrap(), true).is_ok()
+    }
+
     pub fn password_matches(&self, pw: &[u8]) -> bool {
         crate::hello::constant_time_eq(pw, self.password.lock().unwrap().as_bytes())
     }

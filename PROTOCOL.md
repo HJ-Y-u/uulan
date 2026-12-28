@@ -64,7 +64,7 @@ Hello（加密，密码留空）          →      解得开 = 密码对
 - **不受代理影响**：代理软件按目的地分流，会让服务器看到的地址和对方收到的不一样，打洞必然失败。所以 iroh 的 UDP 绑定在真网卡上（macOS `IP_BOUND_IF`，Windows `IP_UNICAST_IF`，安卓开着 VPN 时 `android_setsocknetwork`，VPN 不让绕过时仍走 VPN；iroh 1.7 没有这个设置，见 `vendor/netwatch`）；域名解析到代理的假 IP（198.18.0.0/15）时改用加密 DNS 再查一次。
 - **QUIC 连接**：`uulan/session/1` 走控制连接（一条双向流）和媒体包，`uulan/files/1` 走文件连接（每条 TCP 连接一条流）。媒体包是数据报：u8 编号（控制端的哪个 UDP 端口）+ 完整的 UDP 包，一开始就用小包（加密后最多 1224 字节），QUIC 包长从 1263 字节起。
 - **码率**：会话连接不用 QUIC 的拥塞控制，由 uulan 自己管（见「丢包恢复」）。丢包 2% 时 Cubic 和 BBR3 会把 10 Mbit/s 的画面压到 1~2 Mbit/s，延迟好几秒。文件连接用 Cubic。
-- 被控端把这样来的连接当成公网来的：必须加密，猜密码按公网算。
+- 被控端把这样来的连接当成公网来的：必须加密，猜密码按公网算。密码也要更强（`crates/core/src/password.rs`）：打开开关时检查，不合格就先请用户换；没换之前这样来的连接一律拒绝（status=1，附原因），不看密码对不对。局域网不受影响。
 - 调试：两端设 `UULAN_P2P_FAR=1` 就只走公网地址，在家里也能试；`UULAN_P2P_FAR=1 cargo test --release -p uulan-host-core --test far_link another_network -- --ignored --nocapture` 完整连一次。
 
 ### 从网页连

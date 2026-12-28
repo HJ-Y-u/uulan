@@ -157,6 +157,9 @@ impl Video for FakeVideo {
     }
 }
 
+/// (Good enough for 外网直连.)
+const PASSWORD: &str = "k7m4qx2p";
+
 fn params() -> Params {
     Params {
         second_screen: None,
@@ -171,7 +174,7 @@ fn params() -> Params {
         audio: false,
         clipboard: false,
         display_id: 0,
-        password: "pw".into(),
+        password: PASSWORD.into(),
         keys: uulan_core::keymap::KeyMap::DIRECT,
         viewport: None,
         screen: None,
@@ -200,7 +203,7 @@ struct Seen {
 
 /// `settle`: seconds left out of everything but `first_ms`.
 fn watch(link: Option<Spec>, outside: bool, settle: f64, secs: f64) -> Seen {
-    let opts = Options { port: 0, password: "pw".into(), discovery: false, outside, ..Default::default() };
+    let opts = Options { port: 0, password: PASSWORD.into(), discovery: false, outside, ..Default::default() };
     let server = Server::start(Arc::new(FakeHost { office: false, ..Default::default() }), opts).unwrap();
     let t0 = Instant::now();
     let client = net::connect_over("127.0.0.1", server.port(), &params(), link).unwrap();
@@ -333,7 +336,7 @@ fn a_device_in_another_network_is_reached_through_its_door() {
     let dir = std::env::temp_dir().join(format!("uulan-door-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     config::set_config_dir(dir.clone());
-    let opts = Options { port: 0, password: "pw".into(), discovery: false, ..Default::default() };
+    let opts = Options { port: 0, password: PASSWORD.into(), discovery: false, ..Default::default() };
     let server = Server::start(Arc::new(FakeHost { office: false, files: Some(Arc::new(Folder(dir.clone()))) }), opts).unwrap();
     let peer = Arc::new(std::sync::Mutex::new(None));
     let p = peer.clone();
@@ -355,6 +358,10 @@ fn a_device_in_another_network_is_reached_through_its_door() {
     assert!(stranger.info.p2p && stranger.info.encrypted);
     assert!(known::door(&code.address(), 47800).is_some());
     drop(stranger);
+    server.set_password("1234");
+    let easy = net::connect(&code.address(), 47800, &net::Params { password: "1234".into(), ..params() }).err().unwrap();
+    assert!(easy.to_string().contains("密码太简单"), "{easy}");
+    server.set_password(PASSWORD);
 
     // At home once.
     let home = net::connect("127.0.0.1", server.port(), &params()).unwrap();
@@ -400,7 +407,7 @@ fn a_device_in_another_network_is_reached_through_its_door() {
 /// Trains of packets show what the link carries before the picture needs it.
 #[test]
 fn a_far_link_is_measured_at_once() {
-    let opts = Options { port: 0, password: "pw".into(), discovery: false, ..Default::default() };
+    let opts = Options { port: 0, password: PASSWORD.into(), discovery: false, ..Default::default() };
     let server = Server::start(Arc::new(FakeHost { office: true, ..Default::default() }), opts).unwrap();
     let link = Spec::parse("rtt=30,mbit=100").unwrap();
     let client = net::connect_over("127.0.0.1", server.port(), &params(), Some(link)).unwrap();
@@ -419,7 +426,7 @@ fn a_far_link_is_measured_at_once() {
 fn how_soon() {
     const AT: [f64; 7] = [1.0, 2.0, 3.0, 5.0, 10.0, 20.0, 30.0];
     let run = |office: bool, link: Spec| {
-        let opts = Options { port: 0, password: "pw".into(), discovery: false, ..Default::default() };
+        let opts = Options { port: 0, password: PASSWORD.into(), discovery: false, ..Default::default() };
         let server = Server::start(Arc::new(FakeHost { office, ..Default::default() }), opts).unwrap();
         let t0 = Instant::now();
         let client = net::connect_over("127.0.0.1", server.port(), &params(), Some(link)).unwrap();

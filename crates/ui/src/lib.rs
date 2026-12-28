@@ -220,8 +220,8 @@ pub fn run(platform: Platform, mut launch: Launch) {
         #[cfg(target_os = "macos")]
         mac::install(&state, cx);
         // Also when started in the menu bar (login, after an update) if 允许被控 lacks a
-        // permission: nobody can control this computer until it is allowed.
-        if !background || state.read(cx).permission_needed() {
+        // permission: nobody can control this computer until it is allowed. Or a better password.
+        if !background || state.read(cx).person_needed() {
             view::open_main_window(&state, cx);
         }
         #[cfg(any(windows, target_os = "macos"))]

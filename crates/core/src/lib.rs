@@ -21,6 +21,7 @@ pub mod net;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod opus;
 pub mod overlay;
+pub mod password;
 pub mod placement;
 pub mod proto;
 pub mod regions;

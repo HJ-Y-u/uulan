@@ -84,6 +84,10 @@ pub struct MainView {
     p2p_server: Entity<InputState>,
     editing_p2p_server: bool,
     p2p_server_error: Option<&'static str>,
+    /// A better password, suggested on turning 外网直连 on with one that is too easy.
+    p2p_pw: Entity<InputState>,
+    asking_p2p_pw: bool,
+    p2p_pw_error: Option<&'static str>,
     /// The privacy screen's picture as the 设置 page shows it: None until read, then Some(None)
     /// for black. And why the last pick was refused.
     privacy_img: Option<Option<Arc<Image>>>,
@@ -162,6 +166,7 @@ impl MainView {
         let custom_mbps = cx.new(|cx| InputState::new(window, cx).default_value(custom));
         let host_pw = cx.new(|cx| InputState::new(window, cx).placeholder("4 到 32 个字符"));
         let p2p_server = cx.new(|cx| InputState::new(window, cx).placeholder("relay.example.com 或 1.2.3.4:8443"));
+        let p2p_pw = cx.new(|cx| InputState::new(window, cx).default_value(uulan_core::password::random(true)));
         let screen_pw = cx.new(|cx| InputState::new(window, cx).placeholder("主电脑上显示的密码").masked(true));
         let resolution = cx.new(|cx| SelectState::new(res_choices(), Some(IndexPath::new(res_ix)), window, cx));
         let codec_items: Choices = CodecPref::ALL.iter().map(|c| codec_label(*c, hevc).into()).collect();
@@ -201,6 +206,14 @@ impl MainView {
             if let InputEvent::PressEnter { .. } = ev {
                 this.start_with_password(cx);
             }
+        }));
+        subs.push(cx.subscribe_in(&p2p_pw, window, |this, _, ev: &InputEvent, _, cx| match ev {
+            InputEvent::PressEnter { .. } => this.take_p2p_password(cx),
+            InputEvent::Change if this.p2p_pw_error.is_some() => {
+                this.p2p_pw_error = None;
+                cx.notify();
+            }
+            _ => {}
         }));
         subs.push(cx.subscribe_in(&p2p_server, window, |this, _, ev: &InputEvent, _, cx| match ev {
             InputEvent::PressEnter { .. } => this.save_p2p_server(cx),
@@ -279,6 +292,9 @@ impl MainView {
             p2p_server,
             editing_p2p_server: false,
             p2p_server_error: None,
+            p2p_pw,
+            asking_p2p_pw: false,
+            p2p_pw_error: None,
             editing_host_pw: false,
             privacy_img: None,
             privacy_img_error: None,
@@ -319,7 +335,7 @@ impl MainView {
 
     fn save_host_password(&mut self, cx: &mut Context<Self>) {
         let typed = self.host_pw.read(cx).value().to_string();
-        match uulan_core::config::check_password(&typed) {
+        match uulan_core::password::check(&typed, self.state.read(cx).cfg.host.p2p) {
             Ok(pw) => {
                 let pw = pw.to_string();
                 self.editing_host_pw = false;
@@ -332,6 +348,40 @@ impl MainView {
                 cx.notify();
             }
         }
+    }
+
+    /// 外网直连 switched. On, with a password that is too easy for it: asks for a better one first.
+    fn switch_p2p(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.asking_p2p_pw = on && self.state.read(cx).password_is_easy();
+        self.p2p_pw_error = None;
+        if self.asking_p2p_pw {
+            let focus = self.p2p_pw.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        } else {
+            self.state.update(cx, |s, cx| s.set_host_p2p(on, cx));
+        }
+        cx.notify();
+    }
+
+    /// The person agreed to the better password: from now on it is this computer's.
+    fn take_p2p_password(&mut self, cx: &mut Context<Self>) {
+        match uulan_core::password::check(&self.p2p_pw.read(cx).value(), true) {
+            Ok(pw) => {
+                let pw = pw.to_string();
+                self.asking_p2p_pw = false;
+                self.p2p_pw_error = None;
+                self.editing_host_pw = false;
+                self.show_host_password = true;
+                self.state.update(cx, |s, cx| {
+                    s.host_set_password(&pw, cx);
+                    if !s.cfg.host.p2p {
+                        s.set_host_p2p(true, cx);
+                    }
+                });
+            }
+            Err(why) => self.p2p_pw_error = Some(why),
+        }
+        cx.notify();
     }
 
     /// The person's own server for 外网直连: the input opens with the one in use.
@@ -1316,7 +1366,11 @@ impl MainView {
                 None => div()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child("对方连接时输入这个密码。保存后，正在进行的连接不受影响。"),
+                    .child(if self.state.read(cx).cfg.host.p2p {
+                        "外网直连开着：至少 8 个字符，要有字母和数字。"
+                    } else {
+                        "对方连接时输入这个密码。保存后，正在进行的连接不受影响。"
+                    }),
             });
         let pw_row = h_flex()
             .gap_1()
@@ -1507,20 +1561,57 @@ impl MainView {
         let s = self.state.read(cx);
         let (wanted, error, works) = (s.cfg.host.p2p, s.host_p2p_error.clone(), s.p2p_server_works.clone());
         let server = s.cfg.host.p2p_server.trim_start_matches("https://").to_string();
-        let code = s.cfg.host.found_by();
+        let ask = s.password_is_easy() && (wanted || self.asking_p2p_pw);
+        let code = s.cfg.host.found_by().filter(|_| !ask);
         let g = group(&theme).child(setting_row(
             "允许从外网直连这台电脑",
             Some("不在同一个局域网也能控制这台电脑。画面和操作直接传输，不经过服务器。".into()),
-            Switch::new("host-p2p").checked(wanted).on_click(cx.listener(|this, c: &bool, _, cx| {
-                let c = *c;
-                this.state.update(cx, |s, cx| s.set_host_p2p(c, cx));
-            })),
+            Switch::new("host-p2p").checked(wanted).on_click(cx.listener(|this, c: &bool, window, cx| this.switch_p2p(*c, window, cx))),
             true,
             &theme,
         ));
         let g = g.children(error.map(|why| {
             div().px_4().py_3().border_t_1().border_color(theme.border).text_sm().text_color(theme.danger).child(why)
         }));
+        let g = if ask {
+            let title = if wanted { "密码太简单，外网直连已暂停" } else { "从外网连接，要用更强的密码" };
+            g.border_color(theme.warning).child(
+                v_flex()
+                    .px_4()
+                    .py_3()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(status_item(theme.warning, title.into()))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(Input::new(&self.p2p_pw).w(px(210.)))
+                            .child(
+                                Button::new("p2p-pw-take")
+                                    .primary()
+                                    .small()
+                                    .label(if wanted { "换成这个密码" } else { "换成这个密码并打开" })
+                                    .on_click(cx.listener(|this, _, _, cx| this.take_p2p_password(cx))),
+                            )
+                            .when(!wanted, |d| {
+                                d.child(Button::new("p2p-pw-cancel").ghost().small().label("取消").on_click(cx.listener(|this, _, _, cx| {
+                                    this.asking_p2p_pw = false;
+                                    cx.notify();
+                                })))
+                            }),
+                    )
+                    .child(match self.p2p_pw_error {
+                        Some(why) => div().text_sm().text_color(theme.danger).child(why),
+                        None => div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child("可以自己改，至少 8 个字符，要有字母和数字。换了以后，其他设备要重新输入密码。"),
+                    }),
+            )
+        } else {
+            g
+        };
         let row = if self.editing_p2p_server {
             v_flex()
                 .gap_1()

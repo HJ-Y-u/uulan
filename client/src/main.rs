@@ -497,6 +497,14 @@ fn own_code(server: String) -> uulan_core::code::Code {
     code
 }
 
+/// 外网直连 needs a better password than the LAN does.
+fn good_enough(password: &str, p2p: bool) -> Result<()> {
+    match uulan_core::password::check(password, true) {
+        Err(why) if p2p => bail!("--p2p: {why}"),
+        _ => Ok(()),
+    }
+}
+
 /// Command-line host on macOS: the same Swift host as the app's (with file transfer), no window.
 #[cfg(target_os = "macos")]
 fn run_host(args: &[String]) -> Result<()> {
@@ -516,6 +524,7 @@ fn run_host(args: &[String]) -> Result<()> {
     if password.is_empty() {
         bail!("--host needs --password");
     }
+    good_enough(&password, p2p.is_some())?;
     mac::run_host_cli(port, &password, web, p2p.map(own_code))
 }
 
@@ -539,6 +548,7 @@ fn run_host(args: &[String]) -> Result<()> {
     if o.password.is_empty() {
         bail!("--host needs --password");
     }
+    good_enough(&o.password, p2p.is_some())?;
     o.p2p = p2p.map(own_code);
     host::run(o)
 }
