@@ -26,4 +26,7 @@ perl -pi -e "s|'VERSION'|'uulan-$version'|; s|\\['FILES'\\]|['./',$files]|" "$ou
 grep -q "$version" "$out/sw.js" && grep -q "viewer.wasm" "$out/sw.js"
 ! grep -qF "$HOME" "$out"/* || { echo "a path of this computer is in $out" >&2; exit 1; }
 touch "$out/.nojekyll"
+# (GitHub Pages: the address of PAGE. Without this file a new version would take the domain away.)
+domain=$(sed -n 's|^pub const PAGE: &str = "https://\([^/"]*\)/";$|\1|p' crates/core/src/code.rs)
+[ -z "$domain" ] || printf %s "$domain" > "$out/CNAME"
 du -sh "$out"
