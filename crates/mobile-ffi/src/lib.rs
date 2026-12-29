@@ -1908,7 +1908,7 @@ mod tests {
                     let _ = host_done_tx.send(items);
                 }
             });
-            let dest = Arc::new(move |_p| host_root_clone.clone());
+            let dest: files::DestFn = Arc::new(move |_p| host_root_clone.clone());
             let link = FileLink::accept(s, dest, ev).unwrap();
             let shelf = Arc::new(ClipShelf::default());
             let clip = shelf.offer(vec![host_root.join("from_host.txt")]);

@@ -154,38 +154,49 @@ pub(crate) fn user_save_dir() -> std::path::PathBuf {
         return crate::win::shell::save_dir();
     }
     match service::user_token() {
-        Some(t) => service::user_config()
-            // The system host may write anywhere, the user whose setting this is may not: only a
-            // folder they can write to themselves. Then once more as this process (their network
-            // drives aren't there for it).
-            .filter(|c| !c.save_dir.trim().is_empty())
-            .and_then(|c| {
-                let dir = {
-                    let user = t.impersonate().ok()?;
-                    let dir = crate::files::chosen_dir(&c);
-                    drop(user);
-                    dir
-                };
-                let dir = dir.filter(|d| crate::files::check_save_dir(d).is_ok());
-                if dir.is_none() {
-                    log(format!("received files go to Downloads: can't use {}", c.save_dir));
-                }
-                dir
-            })
-            .unwrap_or_else(|| crate::win::shell::downloads(Some(t.0))),
+        Some(t) => save_dir_of(&t),
         None => std::env::var_os("PUBLIC").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Users\\Public".into()).join("Downloads"),
     }
 }
 
+fn save_dir_of(t: &service::UserToken) -> std::path::PathBuf {
+    service::user_config()
+        .filter(|c| !c.save_dir.trim().is_empty())
+        .and_then(|c| {
+            // Only a folder they can write to themselves.
+            let dir = t.impersonate().ok().and_then(|_user| crate::files::chosen_dir(&c));
+            if dir.is_none() {
+                log(format!("received files go to Downloads: can't use {}", c.save_dir));
+            }
+            dir
+        })
+        .unwrap_or_else(|| crate::win::shell::downloads(Some(t.0)))
+}
+
+/// Where a batch from the viewer goes. The system host writes it as the signed-in user, also when
+/// they sign out meanwhile.
+pub(crate) fn user_place(staged: bool) -> crate::files::Place {
+    let token = if system_mode() { service::user_token() } else { None };
+    let Some(t) = token else {
+        return if staged { user_stage() } else { user_save_dir() }.into();
+    };
+    let dir = if staged { crate::files::stage_root(&crate::win::shell::user_temp(Some(t.0))) } else { save_dir_of(&t) };
+    let access = move || match t.impersonate() {
+        Ok(user) => Ok(Box::new(user) as Box<dyn std::any::Any>),
+        Err(e) => Err(format!("无法以登录用户的身份写入文件：{e}")),
+    };
+    crate::files::Place { dir, access: std::sync::Arc::new(access) }
+}
+
 /// Where files the viewer pastes are staged: the signed-in user's temp folder (Explorer, running
-/// as that user, copies them from there).
+/// as that user, copies them from there); at the sign-in screen, a folder only the system can use.
 pub(crate) fn user_stage() -> std::path::PathBuf {
     let temp = if !system_mode() {
         crate::win::shell::user_temp(None)
     } else {
         match service::user_token() {
             Some(t) => crate::win::shell::user_temp(Some(t.0)),
-            None => std::env::var_os("PUBLIC").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Users\\Public".into()),
+            None => service::data_dir(),
         }
     };
     crate::files::stage_root(&temp)
@@ -402,7 +413,10 @@ pub fn start(opts: HostOptions) -> Result<Arc<Server>> {
     // A host that died with the privacy screen up left the pointer hidden for the whole session.
     privacy::show_pointer();
     // Staged by a session that did not end cleanly.
-    crate::files::clean_stage(&user_stage());
+    let stage = user_place(true);
+    if let Ok(_access) = (stage.access)() {
+        crate::files::clean_stage(&stage.dir);
+    }
     crate::files::clean_clip_images();
     uulan_host_core::set_log(|line| log(line));
     let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into());

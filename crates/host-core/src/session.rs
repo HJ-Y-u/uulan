@@ -1759,10 +1759,7 @@ fn files_connect(server: &Server, stream: TcpStream, ip: Ipv4Addr, body: &[u8]) 
         }
     });
     let dest_files = files.clone();
-    let dest: uulan_core::files::DestFn = Arc::new(move |p| match p {
-        Purpose::Save => dest_files.save_dir(),
-        _ => dest_files.stage_dir(),
-    });
+    let dest = uulan_core::files::Dest::new(move |p| dest_files.place(p != Purpose::Save));
     let link = match (&s.keys, &nonce) {
         (Some(k), Some(n)) => FileLink::accept_sealed(stream, k, n, dest, ev),
         _ => FileLink::accept(stream, dest, ev),

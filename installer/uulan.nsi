@@ -125,7 +125,7 @@ Section "uulan（必需）" SecMain
   SetOutPath "$INSTDIR"
   ; Program Files' permissions also elsewhere (D:\ lets every user change what's in new folders):
   ; SYSTEM and administrators full control, users read and run.
-  nsExec::Exec 'icacls "$INSTDIR" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX /q'
+  nsExec::Exec '"$SYSDIR\icacls.exe" "$INSTDIR" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX /q'
   Pop $0
   ${If} $0 != 0
     MessageBox MB_ICONSTOP "无法设置 $INSTDIR 的访问权限（$0）。$\r$\n换一个安装位置后重试。" /SD IDOK
@@ -188,9 +188,9 @@ SectionEnd
 Section "-setup"
   ; The app listens for viewers; a firewall prompt never shows for the service, and the user may
   ; miss it for the app. Private and domain networks, like the prompt's default.
-  nsExec::Exec 'netsh advfirewall firewall delete rule name="${FWRULE}"'
+  nsExec::Exec '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${FWRULE}"'
   Pop $0
-  nsExec::Exec 'netsh advfirewall firewall add rule name="${FWRULE}" dir=in action=allow program="$INSTDIR\uulan.exe" enable=yes profile=private,domain'
+  nsExec::Exec '"$SYSDIR\netsh.exe" advfirewall firewall add rule name="${FWRULE}" dir=in action=allow program="$INSTDIR\uulan.exe" enable=yes profile=private,domain'
   Pop $0
 
   ${If} ${SectionIsSelected} ${SecService}
@@ -205,7 +205,7 @@ Section "-setup"
       WriteRegDWORD HKLM "${REGKEY}" "Service" 1
     ${EndIf}
   ${Else}
-    nsExec::Exec 'sc.exe query uulan'
+    nsExec::Exec '"$SYSDIR\sc.exe" query uulan'
     Pop $0
     ${If} $0 == 0
       DetailPrint "正在卸载系统服务…"
@@ -405,7 +405,7 @@ Function un.onInit
 FunctionEnd
 
 Section "Uninstall"
-  nsExec::Exec 'sc.exe query uulan'
+  nsExec::Exec '"$SYSDIR\sc.exe" query uulan'
   Pop $0
   ${If} $0 == 0
     DetailPrint "正在卸载系统服务…"
@@ -415,7 +415,7 @@ Section "Uninstall"
   DetailPrint "正在关闭正在运行的 uulan…"
   nsExec::ExecToLog '"$INSTDIR\uulan.exe" --setup-stop'
   Pop $0
-  nsExec::Exec 'netsh advfirewall firewall delete rule name="${FWRULE}"'
+  nsExec::Exec '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${FWRULE}"'
   Pop $0
 
   Delete /REBOOTOK "$INSTDIR\uulan.exe"
