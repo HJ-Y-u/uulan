@@ -9732,7 +9732,7 @@ dependencies = [
 
 [[package]]
 name = "uulan"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -9749,7 +9749,7 @@ dependencies = [
 
 [[package]]
 name = "uulan-core"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -9774,7 +9774,7 @@ dependencies = [
 
 [[package]]
 name = "uulan-host-core"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -9798,7 +9798,7 @@ dependencies = [
 
 [[package]]
 name = "uulan-p2p"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -9822,7 +9822,7 @@ dependencies = [
 
 [[package]]
 name = "uulan-ui"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -9839,7 +9839,7 @@ dependencies = [
 
 [[package]]
 name = "uulan-web"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "flate2",
@@ -9858,7 +9858,7 @@ dependencies = [
 
 [[package]]
 name = "uulan-web-viewer"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "blake3",
  "ed25519-dalek 2.2.0",
