@@ -45,8 +45,8 @@ const FILES: &[u8] = b"uulan/files/1";
 
 /// How long the two may take to meet at the server: packets to one abroad get lost a lot.
 const MEET: Duration = Duration::from_secs(20);
-/// One's own server has so long before iroh's are asked too.
-const HEAD_START: Duration = Duration::from_millis(600);
+/// One's own servers have so long before iroh's are asked too. (crates/web/page/far.js: the same.)
+const HEAD_START: Duration = Duration::from_secs(1);
 /// How often the host looks where its own servers are now (a record is asked for again only when its
 /// time is over), and when nobody could tell.
 const LOOK_AGAIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
@@ -266,7 +266,10 @@ fn straight(c: &Connection) -> Option<SocketAddr> {
 pub fn try_server(server: &str) -> Vec<(String, Result<(), &'static str>)> {
     let Ok(server) = server.parse::<RelayUrl>() else { return vec![(server.into(), Err(NO_ANSWER))] };
     runtime().block_on(async {
-        let all = servers::behind(&names::resolver(), &server).await.unwrap_or_else(|| vec![server.clone()]);
+        let all = servers::behind(&names::resolver(), &server).await.unwrap_or_else(|| servers::itself(&server));
+        if all.is_empty() {
+            return vec![(servers::shown(&server), Err("没查到 TXT 记录"))];
+        }
         let itself = all == [server.clone()];
         let tried = all.into_iter().map(|s| (servers::shown(&s), tokio::spawn(try_one(s)))).collect::<Vec<_>>();
         let mut out = Vec::new();
@@ -540,7 +543,7 @@ async fn beside(own: RelayUrl, key: SecretKey, ways: Straight, guests: Guests, u
         let again = if told.is_some() { LOOK_AGAIN } else { NOT_TOLD };
         let before = tell.borrow().clone();
         // (Nobody can tell: where they were, if that is known.)
-        let now = told.or_else(|| before.is_empty().then(|| vec![own.clone()])).unwrap_or_else(|| before.clone());
+        let now = told.or_else(|| before.is_empty().then(|| servers::itself(&own))).unwrap_or_else(|| before.clone());
         if now != before {
             match &door {
                 Some(Closing(ep)) => {
@@ -563,8 +566,10 @@ async fn beside(own: RelayUrl, key: SecretKey, ways: Straight, guests: Guests, u
                     }
                 },
             }
-            let all = now.iter().map(servers::shown).collect::<Vec<_>>().join(", ");
-            guests.inside.log(&format!("p2p: also met at {all}"));
+            guests.inside.log(&match &now[..] {
+                [] => format!("p2p: {} tells of no servers any more", servers::shown(&own)),
+                all => format!("p2p: also met at {}", all.iter().map(servers::shown).collect::<Vec<_>>().join(", ")),
+            });
             tell.send_replace(now);
         }
         tokio::time::sleep(again).await;
@@ -729,12 +734,14 @@ impl Way {
     }
 }
 
-/// Met at one's own server or at iroh's, wherever it is quicker: from where, to where, and the connection.
+/// Met at one's own servers; at iroh's, where those don't lead to it (soon enough). From where, to where,
+/// and the connection.
 async fn meet_somewhere(usual: Own, to: EndpointAddr, own: Option<RelayUrl>, notes: &Notes) -> Result<(Own, EndpointAddr, Connection)> {
     let (id, names): (_, DnsResolver) = (to.id, usual.ep.dns_resolver()?.clone());
     let at_own = async {
         let own = own.context("no other server")?;
-        let all = servers::behind(&names, &own).await.unwrap_or_else(|| vec![own]);
+        let all = servers::behind(&names, &own).await.unwrap_or_else(|| servers::itself(&own));
+        anyhow::ensure!(!all.is_empty(), "nobody tells of other servers");
         let to = all.iter().cloned().fold(EndpointAddr::new(id), EndpointAddr::with_relay_url);
         let own = viewer(Meet::At(all)).await?;
         let c = meet(&own.ep, &to, notes).await?;
