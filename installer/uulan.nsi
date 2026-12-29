@@ -75,7 +75,7 @@ Var DirText    ; the 安装位置 page's text
 !define MUI_ABORTWARNING
 
 !define MUI_WELCOMEPAGE_TITLE "安装 uulan ${VERSION}"
-!define MUI_WELCOMEPAGE_TEXT "uulan 是局域网里用的远程桌面，Windows 和 macOS 可以互相控制。$\r$\n$\r$\n\
+!define MUI_WELCOMEPAGE_TEXT "uulan 是低延迟远程桌面，Windows 和 macOS 可以互相控制。$\r$\n$\r$\n\
 已经装过时，这一步就是更新：设置和上次的选择都会保留。$\r$\n$\r$\n\
 安装时会关闭正在运行的 uulan，正在进行的远程会话会断开；原来开着的 uulan 装好后会自动重新启动。"
 !insertmacro MUI_PAGE_WELCOME
