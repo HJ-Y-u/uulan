@@ -82,6 +82,12 @@ object UulanNative {
     /** [typed] as a 设备码 is shown; "": it was meant to be one, but is wrong; null: something else. */
     @JvmStatic external fun deviceCode(typed: String): String?
 
+    /**
+     * 设备页: every computer once, in 局域网 or 外网. [hosts]: the saved ones, [found]: [discover]'s;
+     * [looked]: false before the first search is over. See `KnownDevice`.
+     */
+    @JvmStatic external fun devices(hosts: String, found: String, looked: Boolean): String
+
     @JvmStatic external fun discover(port: Int, savedJson: String?, timeoutMs: Int): String
 
     @JvmStatic external fun configLoad(): String

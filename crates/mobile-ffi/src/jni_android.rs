@@ -18,9 +18,9 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::{
-    files_cancel_all_impl, files_cancel_recv_impl, files_cancel_send_impl, files_download_impl,
+    device_code_impl, files_cancel_all_impl, files_cancel_recv_impl, files_cancel_send_impl, files_download_impl,
     files_fetch_impl, files_list_dir_impl, files_send_impl, mobile_build_params_impl, mobile_config_load_impl,
-    mobile_config_save_impl, mobile_discover_impl, mobile_init_impl, net_clipboard_files_impl, net_close_impl,
+    mobile_config_save_impl, mobile_devices_impl, mobile_discover_impl, mobile_init_impl, net_clipboard_files_impl, net_close_impl,
     net_connect_impl, net_info_impl, net_start_impl, net_stats_impl, viewer_bind_net_impl,
     viewer_file_close_impl, viewer_file_connect_impl, viewer_offer_image_impl, NetSession,
 };
@@ -159,21 +159,31 @@ pub extern "system" fn Java_com_uulan_app_core_UulanNative_networkChanged(_env: 
     uulan_p2p::network_changed(network as u64);
 }
 
-/// What was typed, if it is a 设备码: the way to show it (without the spaces: the address to keep).
-/// "": it was meant to be one, but isn't; null: something else.
+/// See `device_code_impl`.
 #[no_mangle]
 pub extern "system" fn Java_com_uulan_app_core_UulanNative_deviceCode<'a>(
     mut env: JNIEnv<'a>,
     _class: JClass,
     typed: JString<'a>,
 ) -> jni::sys::jstring {
-    use uulan_core::code::Code;
     let typed = jstr_to_string(&mut env, &typed);
-    match Code::parse(&typed) {
-        Some(code) => new_jstring(&mut env, &code.to_string()),
-        None if Code::mistyped(&typed) => new_jstring(&mut env, ""),
+    match device_code_impl(&typed) {
+        Some(code) => new_jstring(&mut env, &code),
         None => std::ptr::null_mut(),
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_uulan_app_core_UulanNative_devices<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass,
+    hosts: JString<'a>,
+    found: JString<'a>,
+    looked: jboolean,
+) -> jni::sys::jstring {
+    let (hosts, found) = (jstr_to_string(&mut env, &hosts), jstr_to_string(&mut env, &found));
+    let out = mobile_devices_impl(&hosts, &found, looked != 0);
+    new_jstring(&mut env, &out)
 }
 
 #[no_mangle]

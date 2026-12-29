@@ -404,7 +404,7 @@ pub struct HostConfig {
     pub port: u16,
     /// "允许网页控制": a browser can be the viewer too (crates/web).
     pub web: bool,
-    /// "允许从外网直连": others reach this one from other networks (crates/p2p).
+    /// 本机 › 外网: others reach this one from other networks (crates/p2p).
     pub p2p: bool,
     /// Where those devices find it besides iroh's servers: https://…, one of the person's own or a
     /// name whose TXT records tell where that is (`check_server`); or "".

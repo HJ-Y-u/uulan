@@ -71,11 +71,18 @@ impl Devices {
     }
 
     /// `id`: the device's, if known (it may have another address since).
-    fn door(&self, host: &str, port: u16, id: &str) -> Option<DoorAt> {
+    fn at(&self, host: &str, port: u16, id: &str) -> Option<&Device> {
         let addr = host.parse::<Ipv4Addr>().ok();
         let there = |d: &Device| addr.is_some_and(|a| d.addrs.contains(&a)) || d.names.iter().any(|n| n == host);
-        let it = |d: &&Device| d.port == port && if id.is_empty() { there(d) } else { d.id == id };
-        self.0.iter().find(it).map(|d| d.door.clone()).filter(|d| !d.id.is_empty())
+        self.0.iter().find(|d| d.port == port && if id.is_empty() { there(d) } else { d.id == id })
+    }
+
+    fn door(&self, host: &str, port: u16, id: &str) -> Option<DoorAt> {
+        self.at(host, port, id).map(|d| d.door.clone()).filter(|d| !d.id.is_empty())
+    }
+
+    fn code(&self, host: &str, port: u16, id: &str) -> Option<Code> {
+        self.at(host, port, id).filter(|d| !d.door.id.is_empty())?.names.iter().find_map(|n| Code::parse(n))
     }
 
     /// (A device that only moved keeps its other addresses.)
@@ -148,11 +155,24 @@ pub fn door_of(code: &Code) -> DoorAt {
 #[cfg(feature = "p2p")]
 pub use uulan_p2p::try_server;
 
-/// Those of the saved devices that have one.
-pub fn with_door(hosts: &[crate::config::SavedHost]) -> Vec<(String, u16)> {
+/// A saved device that can be reached from another network.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reachable {
+    pub addr: String,
+    pub port: u16,
+    /// If it was ever connected to by that.
+    pub code: Option<Code>,
+}
+
+/// Those of the saved devices that can.
+pub fn reachable(hosts: &[crate::config::SavedHost]) -> Vec<Reachable> {
     let d = load();
-    let any = |h: &&crate::config::SavedHost| Code::parse(&h.addr).is_some() || d.door(&h.addr, h.port, &h.id).is_some();
-    hosts.iter().filter(any).map(|h| (h.addr.clone(), h.port)).collect()
+    let one = |h: &crate::config::SavedHost| {
+        let code = Code::parse(&h.addr).or_else(|| d.code(&h.addr, h.port, &h.id));
+        let door = code.is_some() || d.door(&h.addr, h.port, &h.id).is_some();
+        door.then(|| Reachable { addr: h.addr.clone(), port: h.port, code })
+    };
+    hosts.iter().filter_map(one).collect()
 }
 
 /// Whether the device there was known to encrypt: then it is never spoken to without.
@@ -215,7 +235,8 @@ mod tests {
         d.forget("10.0.0.1", 47800);
         assert_eq!(d.0.len(), 1);
         d.met("10.0.0.2", Some(Ipv4Addr::new(10, 0, 0, 2)), 47800, "mac", &[], &door);
-        assert_eq!((d.0.len(), d.door("10.0.0.2", 47800, "")), (1, Some(door)));
+        assert_eq!((d.0.len(), d.door("10.0.0.2", 47800, "")), (1, Some(door.clone())));
+        assert_eq!(d.code("10.0.0.2", 47800, "").map(|c| c.address()).as_deref(), Some(code));
         d.forget(code, 47800);
         assert!(d.0.is_empty());
     }

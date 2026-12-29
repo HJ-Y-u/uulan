@@ -34,6 +34,7 @@ import com.uulan.app.model.AddressParser
 import com.uulan.app.model.AppConfig
 import com.uulan.app.model.DiscoveredHost
 import com.uulan.app.model.EndpointParseResult
+import com.uulan.app.model.KnownDevice
 import com.uulan.app.model.MobileControlPrefs
 import com.uulan.app.model.MobilePrefsStore
 import com.uulan.app.model.RemoteCombo
@@ -109,6 +110,12 @@ data class MainUiState(
     val mobilePrefs: MobileControlPrefs = MobileControlPrefs(),
     val discovered: List<DiscoveredHost> = emptyList(),
     val discovering: Boolean = false,
+    /** A search came back. */
+    val looked: Boolean = false,
+    /** Every computer once, for 设备页. */
+    val devices: List<KnownDevice> = emptyList(),
+    /** The phone is on a network of its own kind: Wi-Fi or a cable. */
+    val onLan: Boolean = true,
     val connecting: Boolean = false,
     val connectError: String? = null,
     val codecSummary: DeviceCodecSummary? = null,
@@ -183,6 +190,7 @@ class SessionEngine private constructor(context: Context) {
     @Volatile private var lastAutoReconnectAtMs: Long = 0L
     @Volatile private var pendingAutoReconnectReason: String? = null
     private val configSaveLock = Any()
+    private val foundJsonLock = Any()
 
     private var lastStatFrames = 0L
     private var lastStatBytes = 0L
@@ -192,7 +200,6 @@ class SessionEngine private constructor(context: Context) {
         scope.launch {
             runCatching {
                 UulanNative.init(appContext, appContext.filesDir.absolutePath, downloadDir.absolutePath)
-                watchNetwork()
                 cleanStagedSendFiles()
                 val loadedRaw = AppConfig.fromJsonString(UulanNative.configLoad())
                 val codecs = DeviceCodecs.inspect()
@@ -202,7 +209,10 @@ class SessionEngine private constructor(context: Context) {
                 }
                 val hasImg = runCatching { UulanNative.hasPrivacyImage() }.getOrDefault(false)
                 _state.update { it.copy(config = loaded, codecSummary = codecs, hasPrivacyImage = hasImg) }
+                arrange()
                 refreshDiscovery()
+                // (It searches, too: with what is kept.)
+                watchNetwork()
             }
         }
     }
@@ -217,8 +227,10 @@ class SessionEngine private constructor(context: Context) {
             private fun tell(network: Network, addresses: Any?) {
                 val now = listOf(network, pastVpn, addresses)
                 if (now == told) return
+                val first = told == null
                 told = now
                 UulanNative.networkChanged(pastVpn)
+                if (!first && _state.value.session == null) refreshDiscovery()
             }
 
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
@@ -229,6 +241,10 @@ class SessionEngine private constructor(context: Context) {
 
             override fun onLinkPropertiesChanged(network: Network, link: LinkProperties) =
                 tell(network, link.linkAddresses.toSet())
+
+            override fun onLost(network: Network) {
+                if (_state.value.session == null) refreshDiscovery()
+            }
         })
     }
 
@@ -250,9 +266,14 @@ class SessionEngine private constructor(context: Context) {
         else -> EndpointParseResult(code.replace(" ", ""), SavedHost.DEFAULT_PORT)
     }
 
-    /** The way back: how it is shown. */
-    fun targetLabel(addr: String, port: Int): String = UulanNative.deviceCode(addr)?.takeIf { it.isNotEmpty() }
-        ?: if (port == SavedHost.DEFAULT_PORT) addr else "$addr:$port"
+    /** The computer at what was typed: the one that is known there, or another. */
+    fun deviceAt(raw: String): KnownDevice? {
+        val at = parseTarget(raw) ?: return null
+        val code = UulanNative.deviceCode(at.host).orEmpty()
+        return _state.value.devices.firstOrNull { d ->
+            d.addr == at.host && d.port == at.port || code.isNotEmpty() && d.code == code || d.saved.any { it.addr == at.host && it.port == at.port }
+        } ?: KnownDevice(far = code.isNotEmpty(), addr = at.host, port = at.port, code = code)
+    }
 
     fun refreshDiscovery() {
         if (_state.value.discovering) return
@@ -278,10 +299,39 @@ class SessionEngine private constructor(context: Context) {
                 }
                 val raw = runCatching { UulanNative.discover(0, savedList.toString(), 1000) }.getOrDefault("[]")
                 val list = DiscoveredHost.listFromJson(raw)
-                _state.update { it.copy(discovered = list, discovering = false) }
+                _state.update { it.copy(discovered = list, looked = true, onLan = onLan()) }
+                arrange(raw)
+                _state.update { it.copy(discovering = false) }
             } finally {
                 runCatching { if (lock?.isHeld == true) lock.release() }
             }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun onLan(): Boolean {
+        val cm = appContext.getSystemService(ConnectivityManager::class.java) ?: return true
+        return cm.allNetworks.mapNotNull(cm::getNetworkCapabilities).any {
+            it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+                (it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || it.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
+        }
+    }
+
+    /** What a search came back with last. */
+    @Volatile private var foundJson = "[]"
+
+    /** Sorts the computers into their areas again: something was found, or is kept or forgotten. */
+    private fun arrange(found: String? = null) = synchronized(foundJsonLock) {
+        found?.let { foundJson = it }
+        val s = _state.value
+        val hosts = JSONArray().apply { s.config.hosts.forEach { put(it.toJson()) } }.toString()
+        val (devices, moved) = runCatching {
+            KnownDevice.listFromJson(UulanNative.devices(hosts, foundJson, s.looked), s.config.hosts, DiscoveredHost.listFromJson(foundJson))
+        }.getOrNull() ?: return@synchronized
+        _state.update { it.copy(devices = devices) }
+        if (moved != null) {
+            _state.update { it.copy(config = it.config.copy(hosts = moved)) }
+            writeConfig()
         }
     }
 
@@ -375,9 +425,9 @@ class SessionEngine private constructor(context: Context) {
         _state.update { it.copy(mobilePrefs = next) }
     }
 
-    fun removeSavedHost(host: SavedHost) {
-        val nextHosts = _state.value.config.hosts.filterNot { it.addr == host.addr && it.port == host.port }
-        saveConfig(_state.value.config.copy(hosts = nextHosts))
+    fun forget(device: KnownDevice) {
+        val gone = device.saved.map { it.addr to it.port }.toSet()
+        saveConfig(_state.value.config.let { c -> c.copy(hosts = c.hosts.filterNot { (it.addr to it.port) in gone }) })
     }
 
     fun clearConnectError() {
@@ -431,12 +481,16 @@ class SessionEngine private constructor(context: Context) {
     }
 
     private fun saveConfig(config: AppConfig) {
+        val hosts = _state.value.config.hosts
         _state.update { it.copy(config = config) }
         scope.launch {
-            synchronized(configSaveLock) {
-                runCatching { UulanNative.configSave(_state.value.config.toJsonString()) }
-            }
+            writeConfig()
+            if (config.hosts != hosts) arrange()
         }
+    }
+
+    private fun writeConfig() = synchronized(configSaveLock) {
+        runCatching { UulanNative.configSave(_state.value.config.toJsonString()) }
     }
 
     fun cancelConnecting() {

@@ -9,7 +9,9 @@ use uulan_core::code::Code;
 use uulan_core::update::Update;
 use uulan_core::config::{unix_now, Config, SavedHost};
 use uulan_core::password;
+use uulan_core::devices::Device;
 use uulan_core::discovery::{self, Found};
+use uulan_core::known::Reachable;
 use uulan_core::proto::DEFAULT_PORT;
 use uulan_core::second_screen::{Peer, Shown, Side};
 use uulan_core::session::{SessionCtl, SessionEnd, SessionRequest};
@@ -217,8 +219,10 @@ pub struct AppState {
     pub cfg: Config,
     pub page: Page,
     pub found: Vec<Found>,
+    /// A search came back: what isn't in `found` isn't there.
+    pub looked: bool,
     /// Saved devices that can be reached from another network (外网直连).
-    pub with_door: Vec<(String, u16)>,
+    pub reachable: Vec<Reachable>,
     pub scanning: bool,
     scanner: Scanner,
     pub hevc: Option<bool>,
@@ -259,7 +263,7 @@ pub struct AppState {
 }
 
 const EASY_PASSWORD: PermissionWarning = PermissionWarning {
-    short: "密码太简单，外网直连已暂停",
+    short: "密码太简单，外网已暂停",
     detail: "在「本机」页换一个更强的密码后恢复。",
 };
 
@@ -377,7 +381,8 @@ impl AppState {
             cfg,
             page: Page::Devices,
             found: Vec::new(),
-            with_door: Vec::new(),
+            looked: false,
+            reachable: Vec::new(),
             scanning: true,
             scanner,
             hevc: None,
@@ -416,7 +421,8 @@ impl AppState {
             cfg,
             page: Page::Devices,
             found,
-            with_door: Vec::new(),
+            looked: true,
+            reachable: Vec::new(),
             scanning: false,
             scanner,
             hevc: Some(true),
@@ -482,7 +488,8 @@ impl AppState {
                     self.cfg.save();
                     self.sync_probes();
                 }
-                self.with_door = uulan_core::known::with_door(&self.cfg.hosts);
+                self.looked = true;
+                self.reachable = uulan_core::known::reachable(&self.cfg.hosts);
             }
             Msg::Scanning(b) => self.scanning = b,
             Msg::Hevc(b) => self.hevc = Some(b),
@@ -716,6 +723,11 @@ impl AppState {
         self.cfg.saved_for(f, &self.found).map(|i| &self.cfg.hosts[i])
     }
 
+    /// Every known computer once, for the 设备 page.
+    pub fn devices(&self) -> Vec<Device> {
+        self.cfg.devices(&self.found, &self.reachable, self.looked)
+    }
+
     /// Native size of the display that would be streamed from `target`, if known.
     pub fn native_size(&self, target: Option<&(String, u16)>) -> Option<(u32, u32)> {
         let f = target.and_then(|(a, p)| self.found_for(a, *p))?;
@@ -771,15 +783,7 @@ impl AppState {
     }
 
     /// Connect button. `replaces`: the saved device the form was filled from (address, port).
-    pub fn connect(&mut self, target: &str, password: &str, replaces: Option<(String, u16)>, cx: &mut Context<Self>) {
-        let Some((addr, port)) = parse_target(target) else {
-            self.set_message(true, "请输入被控端的 IP 地址或设备码，或在上方选择设备");
-            return;
-        };
-        if Code::mistyped(target) {
-            self.set_message(true, "设备码不对，请检查有没有输错");
-            return;
-        }
+    pub fn connect(&mut self, (addr, port): (String, u16), password: &str, replaces: Option<(String, u16)>, cx: &mut Context<Self>) {
         if self.session_for(&addr, port).is_some() {
             return;
         }
@@ -1212,7 +1216,7 @@ impl AppState {
         cx.notify();
     }
 
-    /// 允许网页控制 and 允许从外网直连 as the switches say.
+    /// 网页控制 and 外网 as the switches say.
     fn apply_host_extras(&mut self) {
         let code = self.cfg.host.found_by().filter(|_| self.host_on);
         self.host_p2p_error = self.host().and_then(|h| h.set_p2p(code.as_ref()).err());

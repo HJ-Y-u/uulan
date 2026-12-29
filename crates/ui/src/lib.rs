@@ -118,7 +118,7 @@ pub trait HostBackend: Send + Sync {
     fn has_web(&self) -> bool {
         false
     }
-    /// 允许从外网直连: whether devices that know this computer reach it from other networks. As
+    /// 外网直连: whether devices that know this computer reach it from other networks. As
     /// `set_web`: while the host is started, and after each `start`. `code`: `HostConfig::found_by`.
     fn set_p2p(&self, _code: Option<&uulan_core::code::Code>) -> Result<(), String> {
         Ok(())
@@ -172,7 +172,7 @@ pub struct Launch {
 
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
-    [Monitor, ScreenShare, Sun, Moon, SunMoon, MonitorSmartphone, TabletSmartphone, Keyboard, MousePointer]
+    [Monitor, ScreenShare, Sun, Moon, SunMoon, MonitorSmartphone, TabletSmartphone, Keyboard, MousePointer, Wifi]
 );
 
 /// The component icons plus the few extra Lucide icons this UI uses.
@@ -244,7 +244,7 @@ mod tests {
     /// An icon that isn't in `AppAssets` is drawn as nothing: a button nobody sees.
     #[test]
     fn every_icon_the_ui_uses_is_embedded() {
-        let names = concat!(include_str!("view.rs"), include_str!("view/screen.rs")).split("IconName::").skip(1).filter_map(|s| s.split(|c: char| !c.is_alphanumeric()).next());
+        let names = concat!(include_str!("view.rs"), include_str!("view/devices.rs"), include_str!("view/host.rs"), include_str!("view/screen.rs")).split("IconName::").skip(1).filter_map(|s| s.split(|c: char| !c.is_alphanumeric()).next());
         for name in names {
             let mut path = String::from("icons/");
             for (i, c) in name.chars().enumerate() {

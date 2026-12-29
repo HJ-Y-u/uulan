@@ -1352,9 +1352,9 @@ const HERE_FIRST: Duration = Duration::from_millis(400);
 
 /// Neither here nor from afar.
 #[cfg(feature = "p2p")]
-const NO_WAY: &str = "没有连上：对方不在这个局域网里，从外网也找不到它。请确认对方电脑开着，并且打开了「允许从外网直连」";
+const NO_WAY: &str = "没有连上：对方不在这个局域网里，从外网也找不到它。请确认对方电脑开着，并且在「本机」页打开了「外网」";
 #[cfg(feature = "p2p")]
-const NOBODY: &str = "找不到这台电脑。请检查设备码，并确认对方电脑开着、打开了「允许从外网直连」";
+const NOBODY: &str = "找不到这台电脑。请检查设备码，并确认对方电脑开着、在「本机」页打开了「外网」";
 #[cfg(feature = "p2p")]
 const NOT_STRAIGHT: &str = "找到了对方，但两边的网络不允许直连。换个网络（比如手机热点）再试";
 

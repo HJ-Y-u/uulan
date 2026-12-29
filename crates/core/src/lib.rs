@@ -10,6 +10,7 @@ pub mod clip_watch;
 pub mod code;
 pub mod config;
 pub mod device;
+pub mod devices;
 pub mod keymap;
 pub mod known;
 mod crypt;

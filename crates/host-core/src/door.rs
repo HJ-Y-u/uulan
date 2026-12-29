@@ -43,7 +43,7 @@ impl uulan_p2p::Inside for Inside {
 }
 
 impl Server {
-    /// 允许从外网直连: opens the door or closes it (None). `code`: 设备码, by which viewers find it.
+    /// 本机 › 外网: opens the door or closes it (None). `code`: 设备码, by which viewers find it.
     pub fn set_p2p(self: &Arc<Self>, code: Option<&Code>) -> Result<()> {
         let mut g = self.doorway.0.lock().unwrap();
         if g.as_ref().map(|(_, now)| now) == code {

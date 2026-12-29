@@ -25,8 +25,9 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
+use uulan_core::code::Code;
 use uulan_core::config::{self, Config, Settings};
-use uulan_core::discovery;
+use uulan_core::discovery::{self, Found};
 use uulan_core::files::{self, ClipFiles, ClipShelf, Dir, EventFn, FileEvent, FileLink, Transfers};
 use uulan_core::net::{self, AudioQueue, Closer, Event, Frame, FrameSinkSlot, InputSender, Params, SessionInfo, Stats};
 use uulan_core::proto::{ScrollKind, CAP_SECOND_SCREEN, DEFAULT_PORT};
@@ -241,6 +242,73 @@ pub(crate) fn mobile_discover_impl(port: u16, saved_json: &str, timeout_ms: u32)
 #[no_mangle]
 pub unsafe extern "C" fn uulan_mobile_discover(port: u16, saved_json: *const c_char, timeout_ms: u32) -> *mut c_char {
     c_string(&mobile_discover_impl(port, &str_arg(saved_json), timeout_ms))
+}
+
+/// 设备页 (`uulan_core::devices`): `hosts`, the config's, are saved again if the search showed where one
+/// of them is now, or which computer it is.
+pub(crate) fn mobile_devices_impl(hosts: &str, found: &str, looked: bool) -> String {
+    let mut cfg = Config { hosts: serde_json::from_str(hosts).unwrap_or_default(), ..Config::default() };
+    let found: Vec<Value> = serde_json::from_str(found).unwrap_or_default();
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let found: Vec<Found> = found
+        .iter()
+        .map(|f| Found {
+            addr: text(&f["addr"]).parse().unwrap_or(std::net::Ipv4Addr::UNSPECIFIED),
+            port: f["port"].as_u64().unwrap_or(DEFAULT_PORT as u64) as u16,
+            version: 0,
+            name: text(&f["name"]),
+            displays: Vec::new(),
+            via: if f["via"] == discovery::FAR { discovery::FAR } else { "" },
+            mac_via: "",
+            os: f["os"].as_u64().unwrap_or(0) as u8,
+            caps: 0,
+            id: text(&f["id"]),
+        })
+        .collect();
+    let moved = cfg.follow(&found);
+    let hosts = &cfg.hosts;
+    let devices = cfg.devices(&found, &uulan_core::known::reachable(hosts), looked).into_iter().map(|d| {
+        let (addr, port) = d.target(hosts, &found);
+        json!({
+            "far": d.far,
+            "door": d.door,
+            "addr": addr,
+            "port": port,
+            "code": d.code.as_ref().map(|c| c.to_string()).unwrap_or_default(),
+            "name": d.name(hosts, &found),
+            "os": d.os(hosts, &found),
+            "found": d.found.first(),
+            "saved": d.saved,
+        })
+    });
+    let devices: Vec<Value> = devices.collect();
+    json!({ "hosts": moved.then_some(hosts), "devices": devices }).to_string()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn uulan_mobile_devices(hosts: *const c_char, found: *const c_char, looked: bool) -> *mut c_char {
+    c_string(&mobile_devices_impl(&str_arg(hosts), &str_arg(found), looked))
+}
+
+/// What was typed, if it is a 设备码: the way to show it (without the spaces: the address to keep).
+/// "": it was meant to be one, but isn't; None: something else.
+pub(crate) fn device_code_impl(typed: &str) -> Option<String> {
+    match Code::parse(typed) {
+        Some(code) => Some(code.to_string()),
+        None => Code::mistyped(typed).then(String::new),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn uulan_mobile_device_code(typed: *const c_char) -> *mut c_char {
+    device_code_impl(&str_arg(typed)).map_or(std::ptr::null_mut(), |code| c_string(&code))
+}
+
+/// The phone is on another network, or the app was asleep (`uulan_p2p::network_changed`).
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub extern "C" fn uulan_mobile_network_changed(card: u32) {
+    uulan_p2p::network_changed(card as u64);
 }
 
 pub(crate) fn mobile_config_load_impl() -> String {

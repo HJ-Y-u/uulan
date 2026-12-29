@@ -351,13 +351,6 @@ data class UiConfig(
     }
 }
 
-/** The one of these that [host] is: by its id, else by its address, if that isn't another's now. */
-fun List<SavedHost>.savedAs(host: DiscoveredHost): SavedHost? =
-    firstOrNull { it.id.isNotEmpty() && it.id == host.id && it.port == host.port }
-        ?: firstOrNull {
-            it.addr == host.addr && it.port == host.port && (it.id.isEmpty() || host.id.isEmpty() || it.id == host.id)
-        }
-
 /** These with [host] first, in place of what was kept of it, there or elsewhere. */
 fun List<SavedHost>.remembering(host: SavedHost): List<SavedHost> =
     listOf(host) + filterNot {
@@ -477,6 +470,59 @@ data class DiscoveredHost(
                     )
                 }
             }
+        }
+    }
+}
+
+/** A computer on 设备页, once, in the area where it is reached now (crates/core/src/devices.rs). */
+data class KnownDevice(
+    /** In 外网. */
+    val far: Boolean = false,
+    /** It can be reached from another network. */
+    val door: Boolean = false,
+    /** Where to connect to. */
+    val addr: String,
+    val port: Int = SavedHost.DEFAULT_PORT,
+    /** Its 设备码 as people read it, if it is known by that. */
+    val code: String = "",
+    val name: String = "",
+    val os: Int? = null,
+    /** What it answered to the search. */
+    val found: DiscoveredHost? = null,
+    /** What is kept of it, an entry with a password first. */
+    val saved: List<SavedHost> = emptyList(),
+) {
+    val endpoint: String get() = if (port == SavedHost.DEFAULT_PORT) addr else "$addr:$port"
+    val title: String get() = name.ifBlank { code.ifEmpty { endpoint } }
+    val osLabel: String
+        get() = when (os) {
+            null -> ""
+            1 -> "Windows"
+            else -> "Mac"
+        }
+
+    companion object {
+        /** From UulanNative.devices, for these [hosts] and [found]; the hosts to keep instead, if any. */
+        fun listFromJson(raw: String, hosts: List<SavedHost>, found: List<DiscoveredHost>): Pair<List<KnownDevice>, List<SavedHost>?> {
+            val obj = JSONObject(raw)
+            val moved = obj.optJSONArray("hosts")?.let { a -> List(a.length()) { SavedHost.fromJson(a.getJSONObject(it)) } }
+            val now = moved ?: hosts
+            val all = obj.getJSONArray("devices")
+            return List(all.length()) { i ->
+                val d = all.getJSONObject(i)
+                val saved = d.getJSONArray("saved")
+                KnownDevice(
+                    far = d.getBoolean("far"),
+                    door = d.getBoolean("door"),
+                    addr = d.getString("addr"),
+                    port = d.getInt("port"),
+                    code = d.getString("code"),
+                    name = d.getString("name"),
+                    os = if (d.isNull("os")) null else d.getInt("os"),
+                    found = if (d.isNull("found")) null else found[d.getInt("found")],
+                    saved = List(saved.length()) { now[saved.getInt(it)] },
+                )
+            } to moved
         }
     }
 }

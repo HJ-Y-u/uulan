@@ -339,7 +339,7 @@ impl Web {
             Lost::Closed => l.closed(),
             Lost::Refused(why) => why,
             Lost::Network if up => session::connection_broke(&std::io::ErrorKind::TimedOut.into()),
-            Lost::Network if self.far => "没有连上。请确认对方电脑开着，并且打开了「允许从外网直连」".into(),
+            Lost::Network if self.far => "没有连上。请确认对方电脑开着，并且在「本机」页打开了「外网」".into(),
             Lost::Network => "连不上被控端的网页入口：那台电脑没开机、不在同一个局域网，或 uulan 没打开「允许网页控制」".into(),
         };
         if up {

@@ -8,7 +8,8 @@
 
 use std::fmt;
 
-const LEN: usize = 12;
+/// Digits of a code.
+pub const LEN: usize = 12;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Code {
@@ -51,8 +52,9 @@ impl Code {
         Code { digits, server: String::new() }
     }
 
-    /// As typed, spaces and all.
+    /// As typed, spaces and all, or as a link.
     pub fn parse(typed: &str) -> Option<Code> {
+        let typed = typed.trim().strip_prefix(PAGE).map_or(typed, |rest| rest.trim_start_matches('#'));
         let (digits, server) = typed.split_once('@').unwrap_or((typed, ""));
         let digits: [u8; LEN] = only_digits(digits)?.try_into().ok()?;
         let server = crate::config::check_server(server).ok()?;
@@ -121,7 +123,7 @@ mod tests {
         for c in [&c, &own] {
             let link = c.link();
             let (page, typed) = link.split_once('#').unwrap();
-            assert_eq!((page, Code::parse(typed).as_ref()), (PAGE, Some(c)));
+            assert_eq!((page, Code::parse(typed).as_ref(), Code::parse(&link).as_ref()), (PAGE, Some(c), Some(c)));
             assert!(typed.bytes().all(|b| b.is_ascii_alphanumeric() || b"@.:-".contains(&b)), "{typed}");
         }
         // The same computer, wherever it is met. Another one otherwise.

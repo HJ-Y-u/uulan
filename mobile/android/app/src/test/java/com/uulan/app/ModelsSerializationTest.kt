@@ -19,8 +19,8 @@ import com.uulan.app.model.SessionInfo
 import com.uulan.app.model.StreamSettings
 import com.uulan.app.model.TransferItem
 import com.uulan.app.model.UiConfig
+import com.uulan.app.model.KnownDevice
 import com.uulan.app.model.remembering
-import com.uulan.app.model.savedAs
 import com.uulan.app.ui.noSecondScreen
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -244,11 +244,20 @@ class ModelsSerializationTest {
         val hosts = listOf(at, other, old).remembering(byCode)
         assertEquals(listOf(byCode, other, old), hosts)
         assertEquals(byCode, SavedHost.fromJson(byCode.toJson()))
+    }
 
-        fun found(addr: String, id: String) = DiscoveredHost(addr, SavedHost.DEFAULT_PORT, 2, "pc", 1, id = id)
-        assertEquals(byCode, hosts.savedAs(found("192.168.1.50", "d1")))
-        assertEquals(old, hosts.savedAs(found("192.168.1.40", "d3")))
-        // Another computer where one was: not that one's password.
-        assertNull(hosts.savedAs(found("192.168.1.30", "d3")))
+    /** What uulan_mobile_devices tells (crates/core/src/devices.rs). */
+    @Test
+    fun devicesInTheirAreas() {
+        val hosts = listOf(SavedHost(addr = "192.168.1.20", id = "d1", password = "a"), SavedHost(addr = "100000000008", id = "d2"))
+        val found = listOf(DiscoveredHost("192.168.1.50", SavedHost.DEFAULT_PORT, 2, "pc", 1, id = "d1"))
+        val raw = """{"hosts":[{"addr":"192.168.1.50","port":47800,"password":"a","id":"d1"},{"addr":"100000000008","port":47800,"id":"d2"}],
+            "devices":[{"far":false,"door":true,"addr":"192.168.1.50","port":47800,"code":"","name":"pc","os":1,"found":0,"saved":[0]},
+            {"far":true,"door":true,"addr":"100000000008","port":47800,"code":"100 000 000 008","name":"","os":null,"found":null,"saved":[1]}]}"""
+        val (devices, moved) = KnownDevice.listFromJson(raw, hosts, found)
+        assertEquals(listOf("192.168.1.50", "100000000008"), moved?.map { it.addr })
+        assertEquals(listOf("pc" to "Windows", "100 000 000 008" to ""), devices.map { it.title to it.osLabel })
+        assertEquals(found[0], devices[0].found)
+        assertEquals("a", devices[0].saved.single().password)
     }
 }
