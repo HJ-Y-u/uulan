@@ -588,7 +588,12 @@ pub(crate) fn write_atomic(dst: &std::path::Path, bytes: &[u8]) -> std::io::Resu
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
     let tmp = dst.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
+    let mut open = std::fs::File::options();
+    open.write(true).create(true).truncate(true);
+    // (Passwords are in there.)
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    std::io::Write::write_all(&mut open.open(&tmp)?, bytes)?;
     if let Err(e) = std::fs::rename(&tmp, dst) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
