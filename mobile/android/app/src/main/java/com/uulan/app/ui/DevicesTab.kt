@@ -236,12 +236,12 @@ fun DevicesTab(
             item(key = "discovered_section") {
                 CenteredColumn {
                     SmallTitle(
-                        text = if (uiState.discovering) "局域网设备（正在扫描…）" else "局域网设备",
+                        text = "局域网设备",
                     )
                     Card(modifier = Modifier.fillMaxWidth()) {
                         if (uiState.discovered.isEmpty()) {
                             BasicComponent(
-                                title = if (uiState.discovering) "正在搜索局域网内的 uulan 设备…" else "未发现局域网设备",
+                                title = if (uiState.discovering) "正在搜索…" else "没有搜到",
                                 summary = "对方要打开「允许被控」。不在同一个局域网时，用下面的设备码连接",
                                 startAction = {
                                     Icon(
@@ -460,7 +460,7 @@ private fun UpdateBanner(
             text = buildString {
                 append("当前是 ${BuildConfig.VERSION_NAME}")
                 if (update.date.isNotEmpty()) append("，新版 ${update.date} 发布")
-                append("。到 GitHub 下载 ${update.asset} 直接安装（覆盖现在这个），设置和连过的电脑都会保留。")
+                append("。下载 ${update.asset} 直接安装，设置和连过的电脑都会保留。")
             },
             color = dim,
             fontSize = 13.sp,
