@@ -92,7 +92,7 @@ struct DevicesView: View {
                 Image(systemName: "network")
                     .foregroundStyle(.secondary)
                     .frame(width: 22)
-                TextField("IP 地址或 IP:端口（默认 47800）", text: $manualAddress)
+                TextField("对方的 IP", text: $manualAddress)
                     .keyboardType(.URL)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
@@ -150,9 +150,9 @@ struct DevicesView: View {
                     || appState.isConnecting
             )
         } header: {
-            Text("手动直连")
+            Text("手动连接")
         } footer: {
-            Text("仅限可信局域网直连，不经过中转服务器。")
+            Text("不在同一个局域网时，用浏览器打开 uu.grok.eat，输入设备码")
         }
     }
 
@@ -219,12 +219,12 @@ struct DevicesView: View {
                 HStack(spacing: 10) {
                     if appState.isDiscovering {
                         ProgressView()
-                        Text("正在搜索局域网设备…")
+                        Text("正在搜索…")
                             .foregroundStyle(.secondary)
                     } else {
                         Image(systemName: "wifi")
                             .foregroundStyle(.secondary)
-                        Text("未发现局域网设备，请确认被控端已打开「允许被控」")
+                        Text("没有搜到。对方要打开「允许被控」")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
@@ -284,7 +284,7 @@ struct DevicesView: View {
                 }
             }
         } header: {
-            Text("局域网发现（UDP 47802）")
+            Text("局域网设备")
         }
     }
 
@@ -333,11 +333,11 @@ struct DevicesView: View {
                             }
                             Spacer()
                             if !item.password.isEmpty {
-                                Text(asScreen ? "一键当副屏" : "一键直连")
+                                Text(asScreen ? "一键当副屏" : "一键连接")
                                     .font(.caption)
                                     .foregroundStyle(Color.accentColor)
                             } else {
-                                Text("需输密码")
+                                Text("要输密码")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -426,14 +426,14 @@ private struct ConnectSheet: View {
                     }
                 }
 
-                Section("认证") {
-                    SecureField("请输入被控端密码", text: $password)
+                Section("密码") {
+                    SecureField("对方「本机」页上的密码", text: $password)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                     Toggle("记住密码", isOn: $rememberPassword)
                 }
 
-                Section("本次连接画质") {
+                Section("画质与编码") {
                     Picker("帧率", selection: $settings.fps) {
                         ForEach(UulanConnectionSettings.fpsChoices, id: \.self) { f in
                             Text("\(f) fps").tag(f)
@@ -478,7 +478,7 @@ private struct ConnectSheet: View {
                             Text("4:4:4 清晰文字")
                                 .foregroundStyle(.secondary)
                             Spacer()
-                            Text(settings.codec == .h264 ? "仅 H.265 支持" : "本机不支持")
+                            Text(settings.codec == .h264 ? "需要 HEVC" : "这台设备不能解码")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
