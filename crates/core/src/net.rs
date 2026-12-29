@@ -1340,7 +1340,7 @@ fn reach(host: &str, port: u16, password: &str, link: Option<crate::testlink::Sp
 #[cfg(feature = "p2p")]
 fn reach_door(door: &crate::known::DoorAt, password: &str) -> Result<Reached> {
     let way = uulan_p2p::Way::find(&door.id, &door.relay).inspect_err(|e| crumb(&format!("p2p: {e:#}")))?;
-    crumb(&format!("p2p: a straight way to {} after {} ms", way.there, way.took.as_millis()));
+    crumb(&format!("p2p: a straight way to {} after {} ms:{}", way.there, way.took.as_millis(), way.how));
     let mut tcp = open_control(way.tcp)?;
     let Some(keys) = exchange_keys(&mut tcp, password)? else { bail!(HELLO_ACK_CLOSED) };
     Ok(Reached { tcp, keys: Some(keys), addr: way.tcp, ip: None, by: By::Way(way) })

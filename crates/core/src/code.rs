@@ -31,7 +31,7 @@ fn only_digits(typed: &str) -> Option<Vec<u8>> {
 }
 
 /// Where the web viewer is for everybody (tools/package-web.sh): it finds computers by their code.
-pub const PAGE: &str = "https://jizizr.github.io/uulan/";
+pub const PAGE: &str = "https://uu.grok.eat/";
 
 impl Code {
     /// Opens the page for this computer. (What comes after the # isn't sent to the website.)

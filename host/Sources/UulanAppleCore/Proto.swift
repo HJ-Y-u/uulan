@@ -231,9 +231,16 @@ public enum Clock {
     }
 }
 
+private let logTime: DateFormatter = {
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "en_US_POSIX")
+    f.dateFormat = "MM-dd HH:mm:ss.SSS"
+    return f
+}()
+
+/// With the time before it, as crates/core/src/logfile.rs writes it.
 public func log(_ s: String) {
-    let ts = String(format: "%.3f", Date().timeIntervalSince1970.truncatingRemainder(dividingBy: 100_000))
-    print("[\(ts)] \(s)")
+    print("\(logTime.string(from: Date())) \(s)")
 }
 
 /// Parsed UDP 0x19 Telemetry packet (104 B LE payload for schema 1, 112 B for schema 2).

@@ -150,14 +150,14 @@ Windows 控制 Mac 时默认 Ctrl 和 Win 互换，按 Windows 的习惯直接�
 
 不用装别的软件，也不受 Surge、Clash 等代理影响。iOS 的 uulan 还不支持，请用网页。
 
-两台电脑通过 [iroh](https://github.com/n0-computer/iroh) 的公共服务器找到对方，用国内的 STUN 服务器（斗鱼、芒果 TV、B 站、小米）查自己的公网地址，画面和操作不经过这些服务器。uulan 没有中继：两边的网络不允许直连时就连不上，可以换个网络（比如手机热点），或者用下面的虚拟局域网。
+两台电脑通过 uulan 在国内的服务器或 [iroh](https://github.com/n0-computer/iroh) 的公共服务器找到对方（服务器看得到两边的公网 IP），用国内的 STUN 服务器（斗鱼、芒果 TV、B 站、小米）查自己的公网地址，画面和操作不经过这些服务器。uulan 没有中继：两边的网络不允许直连时就连不上，可以换个网络（比如手机热点），或者用下面的虚拟局域网。
 
 网页会把连过的电脑留在这个浏览器里，记住密码后点一下就连。在手机上把它添加到主屏幕，用起来和 App 一样。
 二维码和链接里有设备码，没有密码。
 
 #### 用自己的服务器
 
-公共服务器都在国外，碰头要 1–2 秒，也不保证稳定。自己有带公网 IP 的服务器（Debian、Ubuntu 等）时，一条命令装好 [iroh-relay](https://github.com/n0-computer/iroh)：
+uulan 默认的服务器由个人维护，不保证一直可用；iroh 的公共服务器都在国外，碰头慢一些。自己有带公网 IP 的服务器（Debian、Ubuntu 等）时，一条命令装好 [iroh-relay](https://github.com/n0-computer/iroh)：
 
 ```bash
 tools/relay-server.sh root@1.2.3.4                      # 用 IP，默认 8443 端口。国内服务器用这个，不涉及域名备案拦截
@@ -260,6 +260,9 @@ uulan 192.168.1.20 --password 123456 --res 4k --fps 120 --codec auto
 | 日志 | `~/Library/Logs/uulan/host.log` | `%APPDATA%\uulan\host.log`、`client.log`；服务在 `%ProgramData%\uulan\` |
 | 收到的文件 | `~/Downloads`，或设置里选的文件夹 | 「下载」文件夹，或设置里选的文件夹；服务模式下没人登录时是 `C:\Users\Public\Downloads` |
 | 遥测 | `~/Library/Logs/uulan/telemetry.jsonl` | 无 |
+
+日志只保留最近的：每个日志文件最多 2 MiB，写满后改名为 `host.old.log`（替换掉更早的那份）再写新的，重启后接着写；
+遥测每份 8 MiB，同样留两份。超过 14 天没写过的日志，下次启动时删掉。反馈问题时把 `.old` 的那份也带上。
 
 ## 限制和已知问题
 

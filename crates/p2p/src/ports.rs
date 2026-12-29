@@ -6,6 +6,7 @@
 //! the next one there: about 1800 in all were seen. (So they mustn't be used up: whoever asks for many
 //! leaves the line without. A place that was sent to before may get ports from then again.)
 
+use crate::notes::{some, Notes};
 use crate::{card, stun};
 use iroh::Endpoint;
 use std::net::{IpAddr, SocketAddr};
@@ -43,7 +44,7 @@ pub enum Net {
 }
 
 /// How it is now. (Networks of several lines may answer differently each time.)
-pub async fn here(ep: &Endpoint) -> Net {
+pub async fn here(ep: &Endpoint, notes: &Notes) -> Net {
     /// Where ports change: what was seen, and when.
     static SEEN: tokio::sync::Mutex<Vec<(Instant, SocketAddr)>> = tokio::sync::Mutex::const_new(Vec::new());
     let mut before = SEEN.lock().await;
@@ -52,14 +53,26 @@ pub async fn here(ep: &Endpoint) -> Net {
         return judge(&before.iter().map(|(_, a)| *a).collect::<Vec<_>>(), QUESTIONS);
     }
     let servers = stun::servers(ep).await;
+    if servers.is_empty() {
+        notes.add("STUN: no server's name could be looked up");
+    }
+    let (few, rest) = servers.split_at(servers.len().min(FEW));
     let mut first = Vec::new();
     // (One answer tells nothing.)
     for again in [false, true] {
-        let Some(s) = card::sockets(1).pop() else { return Net::Silent };
-        let now = stun::seen_by(&s, &servers[..servers.len().min(FEW)], 3).await;
-        let mut seen: Vec<_> = now.iter().map(|(_, a)| *a).collect();
-        seen.sort();
-        seen.dedup();
+        let Some(s) = card::sockets(1).pop() else {
+            notes.add("STUN: no socket to ask from");
+            return Net::Silent;
+        };
+        let (mut now, mut asked) = (stun::seen_by(&s, few, 3).await, few);
+        let mut seen = known(&now);
+        // Several addresses: the other servers know of more, and whether there is a port for each place
+        // after all.
+        if seen.len() > 1 && !rest.is_empty() {
+            now.extend(stun::seen_by(&s, rest, rest.len() / 2 + 1).await);
+            (seen, asked) = (known(&now), &servers);
+        }
+        notes.add(format!("STUN: {}", told(asked, &now)));
         let enough = now.len() > 1;
         if enough && seen.len() == 1 {
             return Net::Fixed(s, seen);
@@ -80,15 +93,31 @@ pub async fn here(ep: &Endpoint) -> Net {
     if first.is_empty() {
         return Net::Silent;
     }
-    let now = more(&others(servers)).await;
+    let now = more(&others(servers), notes).await;
     before.extend(first.iter().chain(&now).map(|a| (Instant::now(), *a)));
     judge(&before.iter().map(|(_, a)| *a).collect::<Vec<_>>(), now.len())
 }
 
+fn known(now: &[(SocketAddr, SocketAddr)]) -> Vec<SocketAddr> {
+    let mut seen: Vec<_> = now.iter().map(|(_, a)| *a).collect();
+    seen.sort();
+    seen.dedup();
+    seen
+}
+
+/// For the log: what a socket was seen as, and by how many of those `asked`.
+fn told(asked: &[SocketAddr], now: &[(SocketAddr, SocketAddr)]) -> String {
+    let by = |a: &SocketAddr| now.iter().filter(|(_, b)| a == b).count();
+    let seen: Vec<_> = known(now).iter().map(|a| format!("{a} by {}", by(a))).collect();
+    let silent: Vec<_> = asked.iter().filter(|s| !now.iter().any(|(b, _)| b == *s)).collect();
+    let silent = if silent.is_empty() { String::new() } else { format!("; no answer from {}", some(&silent)) };
+    format!("a socket is seen as {}{silent}", if seen.is_empty() { "nothing".into() } else { seen.join(", ") })
+}
+
 /// The network keeps ports, it seemed (`seen`), but nobody gets through to them: a carrier may have an
 /// address and a port for each place, always the same ones, and a few places don't show it.
-pub async fn after_all(ep: &Endpoint, seen: &[SocketAddr]) -> Net {
-    let now = more(&others(stun::servers(ep).await)).await;
+pub async fn after_all(ep: &Endpoint, seen: &[SocketAddr], notes: &Notes) -> Net {
+    let now = more(&others(stun::servers(ep).await), notes).await;
     any(now.iter().rev().chain(seen).copied().collect())
 }
 
@@ -100,7 +129,7 @@ fn others(mut servers: Vec<SocketAddr>) -> Vec<SocketAddr> {
 }
 
 /// What several new sockets are seen as, in the order they asked.
-pub async fn more(servers: &[SocketAddr]) -> Vec<SocketAddr> {
+pub async fn more(servers: &[SocketAddr], notes: &Notes) -> Vec<SocketAddr> {
     let mut all = JoinSet::new();
     for ((i, s), server) in card::sockets(QUESTIONS).into_iter().enumerate().zip(servers.iter().copied().cycle()) {
         all.spawn(async move {
@@ -110,7 +139,9 @@ pub async fn more(servers: &[SocketAddr]) -> Vec<SocketAddr> {
     }
     let mut seen: Vec<_> = all.join_all().await.into_iter().filter_map(|(i, at)| Some((i, at?))).collect();
     seen.sort();
-    seen.into_iter().map(|(_, at)| at).collect()
+    let seen: Vec<_> = seen.into_iter().map(|(_, at)| at).collect();
+    notes.add(format!("STUN: {QUESTIONS} more sockets are seen as {}", some(&seen)));
+    seen
 }
 
 fn block(a: &SocketAddr) -> u16 {
@@ -161,7 +192,8 @@ fn part(a: &SocketAddr) -> Option<[u8; 2]> {
     }
 }
 
-fn any(mut seen: Vec<SocketAddr>) -> Net {
+/// An end whose ports may be any, going by those `seen`.
+pub fn any(mut seen: Vec<SocketAddr>) -> Net {
     let (min, max) = seen.iter().fold((u16::MAX, 0), |(min, max), a| (min.min(a.port()), max.max(a.port())));
     let more = (max - min) / 8 + BLOCK;
     let all = seen.len() < 6 || max - min > u16::MAX / 2;

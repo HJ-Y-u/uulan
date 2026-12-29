@@ -52,6 +52,28 @@ pub fn here() -> (Option<IpAddr>, Option<IpAddr>) {
     (four, six.filter(|a| matches!(a, IpAddr::V6(a) if a.segments()[0] & 0xE000 == 0x2000)))
 }
 
+/// For the log: the card, its addresses, and what has the routes if that isn't it.
+#[cfg(not(target_os = "android"))]
+pub fn shown() -> String {
+    let name = |i: &netdev::Interface| i.friendly_name.clone().unwrap_or_else(|| i.name.clone());
+    let routes = netdev::get_default_interface().ok();
+    let Some(card) = index().and_then(|n| netdev::get_interfaces().into_iter().find(|i| i.index == n)) else {
+        return format!("no card of its own, by {}", routes.as_ref().map_or("nothing".into(), name));
+    };
+    let four: Vec<_> = card.ipv4.iter().map(|a| a.addr().to_string()).collect();
+    let six = card.ipv6.iter().filter(|a| a.addr().segments()[0] & 0xE000 == 0x2000).count();
+    let taken = routes.filter(|r| r.index != card.index).map(|r| format!(", past {} that has the routes", name(&r))).unwrap_or_default();
+    format!("by {} {} with {six} IPv6 address(es){taken}", name(&card), four.join(" "))
+}
+
+#[cfg(target_os = "android")]
+pub fn shown() -> String {
+    match NETWORK.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => "by the system's network".into(),
+        n => format!("by network {n}, past the VPN"),
+    }
+}
+
 /// A socket at one of them.
 #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 pub fn at(ip: IpAddr) -> io::Result<tokio::net::UdpSocket> {
@@ -91,9 +113,24 @@ fn index() -> Option<u32> {
 }
 
 /// The card that leads to the internet. None: only something virtual does (a VPN), so as the system
-/// decides.
+/// decides. (Looking takes a millisecond or more, too long for each of a thousand sockets.)
 #[cfg(not(target_os = "android"))]
 fn index() -> Option<u32> {
+    use std::time::{Duration, Instant};
+    static LAST: std::sync::Mutex<Option<(Instant, Option<u32>)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    match *last {
+        Some((when, card)) if when.elapsed() < Duration::from_secs(1) => card,
+        _ => {
+            let card = look();
+            *last = Some((Instant::now(), card));
+            card
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn look() -> Option<u32> {
     let real = |i: &netdev::Interface| i.is_up() && i.is_physical() && i.gateway.is_some() && !i.ipv4.is_empty();
     if let Some(i) = netdev::get_default_interface().ok().filter(real) {
         return Some(i.index);
