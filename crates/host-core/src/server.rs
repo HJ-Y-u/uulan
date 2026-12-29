@@ -166,17 +166,22 @@ impl Server {
         let s = server.clone();
         std::thread::Builder::new().name("host-accept".into()).spawn(move || {
             for stream in listener.incoming() {
-                let Ok(stream) = stream else { continue };
+                let Ok(stream) = stream else {
+                    // (No more files to be opened, say: that takes a moment to pass.)
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                };
+                // More than a few that don't say who they are: somebody is filling the host up.
+                let Some(waiting) = Waiting::new(&s.waiting) else { continue };
                 if !s.enabled.load(Relaxed) {
                     // The viewer is told why instead of seeing the connection close.
                     let why = s.off_reason.lock().unwrap().clone();
-                    let _ = std::thread::Builder::new()
-                        .name("host-refuse".into())
-                        .spawn(move || session::refuse_off(stream, &why));
+                    let _ = std::thread::Builder::new().name("host-refuse".into()).spawn(move || {
+                        session::refuse_off(stream, &why);
+                        drop(waiting);
+                    });
                     continue;
                 }
-                // More than a few that don't say who they are: somebody is filling the host up.
-                let Some(waiting) = Waiting::new(&s.waiting) else { continue };
                 let s = s.clone();
                 let _ = std::thread::Builder::new().name("host-session".into()).spawn(move || session::run(s, stream, waiting));
             }
@@ -441,6 +446,21 @@ pub fn discovery_reply(host: &dyn Host, tcp_port: u16) -> Vec<u8> {
     w.0
 }
 
+/// Errors in a row while a socket is read. Single ones are nothing (Windows reports here that a
+/// packet sent earlier wasn't wanted); a socket that has nothing else to say must not keep a
+/// processor busy.
+#[derive(Default)]
+pub(crate) struct Errors(u32);
+
+impl Errors {
+    pub fn another(&mut self) {
+        self.0 += 1;
+        if self.0 > 50 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 fn start_discovery(server: &Arc<Server>, port: u16, tcp_port: u16) -> Result<()> {
     let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
     let _ = s.set_reuse_address(true);
@@ -449,8 +469,13 @@ fn start_discovery(server: &Arc<Server>, port: u16, tcp_port: u16) -> Result<()>
     let (host, enabled) = (server.host.clone(), server.enabled.clone());
     std::thread::Builder::new().name("host-discovery".into()).spawn(move || {
         let mut buf = [0u8; 512];
+        let mut errors = Errors::default();
         loop {
-            let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
+            let Ok((n, from)) = sock.recv_from(&mut buf) else {
+                errors.another();
+                continue;
+            };
+            errors = Errors::default();
             let mut r = Reader::new(&buf[..n]);
             if r.u16() != Some(MAGIC) || r.u8() != Some(D_REQUEST) || !enabled.load(Relaxed) {
                 continue;
