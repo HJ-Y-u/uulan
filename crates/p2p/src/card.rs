@@ -53,7 +53,7 @@ pub fn here() -> (Option<IpAddr>, Option<IpAddr>) {
 }
 
 /// For the log: the card, its addresses, and what has the routes if that isn't it.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn shown() -> String {
     let name = |i: &netdev::Interface| i.friendly_name.clone().unwrap_or_else(|| i.name.clone());
     let routes = netdev::get_default_interface().ok();
@@ -66,7 +66,7 @@ pub fn shown() -> String {
     format!("by {} {} with {six} IPv6 address(es){taken}", name(&card), four.join(" "))
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 pub fn shown() -> String {
     match NETWORK.load(std::sync::atomic::Ordering::Relaxed) {
         0 => "by the system's network".into(),
@@ -112,9 +112,15 @@ fn index() -> Option<u32> {
     Some(0)
 }
 
+/// (An app isn't let see the routes there.)
+#[cfg(target_os = "ios")]
+fn index() -> Option<u32> {
+    Some(NETWORK.load(std::sync::atomic::Ordering::Relaxed) as u32).filter(|n| *n != 0)
+}
+
 /// The card that leads to the internet. None: only something virtual does (a VPN), so as the system
 /// decides. (Looking takes a millisecond or more, too long for each of a thousand sockets.)
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn index() -> Option<u32> {
     use std::time::{Duration, Instant};
     static LAST: std::sync::Mutex<Option<(Instant, Option<u32>)>> = std::sync::Mutex::new(None);
@@ -129,7 +135,7 @@ fn index() -> Option<u32> {
     }
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn look() -> Option<u32> {
     let real = |i: &netdev::Interface| i.is_up() && i.is_physical() && i.gateway.is_some() && !i.ipv4.is_empty();
     if let Some(i) = netdev::get_default_interface().ok().filter(real) {
@@ -163,9 +169,9 @@ fn bind(s: &SockRef<'_>, family: IpFamily, card: u32) -> io::Result<()> {
     }
 }
 
-/// Android's own number for the network to use (`Network.getNetworkHandle`), told by the app; 0: as
-/// the system decides.
-#[cfg(target_os = "android")]
+/// The network to use, told by the app: Android's own number for it (`Network.getNetworkHandle`), on
+/// an iPhone the card's (`NWInterface.index`). 0: as the system decides.
+#[cfg(any(target_os = "android", target_os = "ios"))]
 pub static NETWORK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(target_os = "android")]

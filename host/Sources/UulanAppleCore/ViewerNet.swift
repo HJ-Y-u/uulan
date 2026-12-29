@@ -209,6 +209,7 @@ public struct ViewerInfo: Equatable, Sendable {
     public var caps: UInt32 = 0
     /// The host's IPv4 address as connected to (the file connection goes there too).
     public var peerIP = ""
+    public var peerPort: UInt16 = 0
 
     public var osName: String { hostOS == P.osWindows ? "Windows" : "Mac" }
 
@@ -732,6 +733,7 @@ public final class ViewerSession {
         info.hostOS = UInt8(truncatingIfNeeded: int("host_os"))
         info.caps = UInt32(truncatingIfNeeded: int("caps"))
         info.peerIP = o["peer_ip"] as? String ?? ""
+        info.peerPort = UInt16(truncatingIfNeeded: int("peer_port"))
         return ViewerSession(params: p, info: info, handle: handle, tcpFd: Int32(truncatingIfNeeded: int("tcp_fd")), ffi: ffi)
     }
 

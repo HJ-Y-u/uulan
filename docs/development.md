@@ -6,7 +6,7 @@
 
 - `crates/core`：协议、加密、设置、设备发现、控制端的网络会话、会话菜单（Rust，各端共用）。
 - `crates/host-core`：被控端（Windows 和 Mac 共用）：握手、收发包、码率控制、局部更新。平台只实现 `platform.rs` 里的几个接口。
-- `crates/p2p`：外网直连（iroh），两端的桥，电脑和安卓用；`vendor/netwatch` 是它依赖的库，改了两处。
+- `crates/p2p`：外网直连（iroh），两端的桥，电脑和手机用；`vendor/netwatch` 是它依赖的库，改了两处。
 - `crates/ui`：主窗口（设备、本机、设置）和托盘，用 GPUI 写，两端共用。
 - `client`：程序本体 `uulan`。Windows 的控制端在 `client/src/win`，被控端在 `client/src/host`。
 - `crates/mobile-ffi`：控制端连接的 C 接口（Android 还有 JNI），Mac 版和手机端共用。
@@ -136,11 +136,11 @@ Windows 控制端在 `%APPDATA%\uulan\client.log`，被控端在 `host.log`（�
 | iOS | `mobile/ios/project.yml` 的 `MARKETING_VERSION` | `ios-v0.3.0` | `.github/workflows/ios.yml` |
 
 每次推送和 PR 只跑改动涉及的那几个：只改手机端不跑桌面的，手机端在自己的代码或共用的 Rust 代码（`crates/core`、
-`crates/mobile-ffi`，iOS 还有 `host/Sources/UulanAppleCore`）变了时才跑。推送标签（要和对应的版本号一致）时打包并发布
+`crates/mobile-ffi`、`crates/p2p`，iOS 还有 `host/Sources/UulanAppleCore`）变了时才跑。推送标签（要和对应的版本号一致）时打包并发布
 到 Releases：桌面版只发 Mac 安装包（`.pkg`）和 Windows 安装包（`-setup.exe`），标为 Latest（README 里的下载链接指向它）；手机版是
 APK 或未签名 IPA，不标 Latest。改了共用协议的话，手机端新版本要能连旧的桌面端，反过来也一样（新功能靠握手里的能力标记协商）。
 
 发布说明由 `tools/release-notes.sh <标签>` 按同一个 App 上一个标签以来、改到它的提交生成：只改手机端的提交不进桌面版说明，
-手机端只收自己目录和共用 Rust 代码的提交；`fix(android): …` 这样写了别的平台的 scope 也会被排除（`web` 是网页控制端，算桌面版；`p2p` 是外网直连，iOS 没有）。提交标题写成 `feat: …`
+手机端只收自己目录和共用 Rust 代码的提交；`fix(android): …` 这样写了别的平台的 scope 也会被排除（`web` 是网页控制端，算桌面版）。提交标题写成 `feat: …`
 （功能）、`fix: …`（修复）、`docs:` / `ci:` / `refactor:` 等（其他），用使用者看得懂的中文写；改版本号的提交写
 `chore(release): …`，不进说明。

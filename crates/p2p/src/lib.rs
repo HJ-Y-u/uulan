@@ -812,7 +812,7 @@ async fn viewer(meet: Meet) -> Result<Own> {
     }
     let own = Own::new(&meet, Straight::wanted()).await?;
     all.push((meet.clone(), own.clone()));
-    if cfg!(target_os = "android") {
+    if cfg!(any(target_os = "android", target_os = "ios")) {
         tokio::spawn(put_away(meet));
     }
     Ok(own)
@@ -845,9 +845,9 @@ pub unsafe fn on_android(vm: *mut std::ffi::c_void, context: *mut std::ffi::c_vo
     unsafe { iroh::dns::install_android_jni_context(vm, context) };
 }
 
-/// The phone is on another network. `network`: its number (`Network.getNetworkHandle`) where it isn't
-/// the one that the system would choose, because of a VPN; else 0.
-#[cfg(target_os = "android")]
+/// The phone is on another network, or its app was asleep. `network`: its number (`card::NETWORK`) where
+/// it isn't the one that the system would choose, because of a VPN; else 0.
+#[cfg(any(target_os = "android", target_os = "ios"))]
 pub fn network_changed(network: u64) {
     card::NETWORK.store(network, Relaxed);
     runtime().spawn(async {

@@ -27,6 +27,8 @@ targets:
       - sdk: CoreVideo.framework
       - sdk: VideoToolbox.framework
       - sdk: UniformTypeIdentifiers.framework
+      # iroh (外网直连) looks for the name servers there.
+      - sdk: SystemConfiguration.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.jizizr.uulan
