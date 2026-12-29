@@ -1636,7 +1636,7 @@ impl MainView {
                     None => div()
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child("域名或 IP。连不上时自动用公共服务器"),
+                        .child("域名或 IP，留空用默认的。连不上时自动用公共服务器"),
                 })
         } else {
             v_flex()
@@ -1644,7 +1644,7 @@ impl MainView {
                 .child(
                     h_flex()
                         .gap_1()
-                        .child(div().text_sm().child(if server.is_empty() { "iroh 公共服务器".to_string() } else { server }))
+                        .child(div().text_sm().child(if server.is_empty() { "默认".to_string() } else { server }))
                         .child(
                             Button::new("p2p-server-edit")
                                 .label("修改")

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 /// Where uulan looks for them if nobody says another place: a name, https://…; "": there are none.
 /// (crates/web/page/far.js has it too.)
-pub const OURS: &str = "";
+pub const OURS: &str = "https://uulan.grok.eat";
 /// What a record that is meant for uulan begins with.
 const FOR_US: &str = "uulan=";
 /// Servers behind a name, at most.
@@ -74,6 +74,12 @@ mod tests {
         ]);
         assert!(told(&["uulan=", "uulan", "uulan=http://192.0.2.1", "uulans=192.0.2.1", "备案"]).is_empty());
         assert_eq!(told(&["uulan=1.example.com 2.example.com 3.example.com 4.example.com 5.example.com"]).len(), MOST);
+    }
+
+    #[test]
+    fn the_page_looks_at_the_same_place() {
+        let page = include_str!("../../web/page/far.js");
+        assert!(page.contains(&format!("\nconst OURS = '{}';", OURS.trim_start_matches("https://"))));
     }
 
     /// (A name without a record of ours, and an address, are servers themselves.)

@@ -1023,6 +1023,19 @@ mod tests {
         assert_eq!(&b, b"hello");
     }
 
+    /// Nobody named a server: the two meet at `servers::OURS`.
+    #[test]
+    #[ignore = "needs the internet"]
+    fn met_at_ours() {
+        let key = SecretKey::generate().to_bytes();
+        let ours = runtime().block_on(servers::behind(&names::resolver(), &servers::OURS.parse().unwrap())).unwrap();
+        let _door = Door::open(key, "", Arc::new(Echo::new())).unwrap();
+        std::thread::sleep(Duration::from_secs(4));
+        let way = Way::find(&id_of(key), "").unwrap();
+        println!("at {ours:?} after {:.1?}: {}", way.took, way.how);
+        assert!(ours.iter().any(|s| way.how.contains(&servers::shown(s))));
+    }
+
     /// One's own server is gone: the two meet at iroh's.
     #[test]
     #[ignore = "needs iroh-relay and the internet"]
