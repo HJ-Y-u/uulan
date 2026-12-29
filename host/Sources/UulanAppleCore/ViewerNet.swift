@@ -852,13 +852,6 @@ public final class ViewerSession {
 
     // MARK: bidirectional file clipboard FFI helpers
 
-    public static func decodeClip(_ bytes: [UInt8], ffi: UulanViewerFFI = UulanViewerFFI.shared) -> [String: Any]? {
-        guard let jsonStr = ffi.clipDecode(bytes),
-              let obj = (try? JSONSerialization.jsonObject(with: Data(jsonStr.utf8))) as? [String: Any]
-        else { return nil }
-        return obj
-    }
-
     public static func offerViewerFiles(viewerId: UInt64, paths: [String], ffi: UulanViewerFFI = UulanViewerFFI.shared) -> String? {
         guard !paths.isEmpty,
               let data = try? JSONSerialization.data(withJSONObject: paths),

@@ -537,10 +537,4 @@ enum MobileBridge {
         uulan_has_privacy_image()
     }
 
-    static func transferStatus(viewerId: UInt64) -> [TransferRowModel] {
-        guard let json = takeString(uulan_files_transfer_status(viewerId)),
-              let rows = TransferRowModel.parseArray(json: json)
-        else { return [] }
-        return rows
-    }
 }

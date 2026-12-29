@@ -154,7 +154,6 @@ void uulan_net_clipboard_files(const UulanNet *h, const char *clip_json);
 void uulan_net_withdraw_clipboard_files(const UulanNet *h);
 void uulan_net_viewport(const UulanNet *h, uint32_t w, uint32_t hgt);
 void uulan_net_visible(const UulanNet *h, bool visible);
-void uulan_net_privacy(const UulanNet *h, bool on); // older apps: the black cover or off
 /// mode 0 off, 1 black cover (隐私屏), 2 displays dark (熄屏); the answer is UULAN_EV_PRIVACY.
 void uulan_net_privacy_mode(const UulanNet *h, uint8_t mode);
 /// 超级屏: mode 2 with the size of the virtual monitor the host's windows gather on (pixels,

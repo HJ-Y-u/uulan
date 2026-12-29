@@ -393,12 +393,6 @@ impl Server {
         self.put_back("disconnected on the host", None);
     }
 
-    /// The session ended on the host for a reason the viewer should see (T_HOST_ERROR).
-    pub fn fail_current(&self, why: &str, for_viewer: &str) {
-        if let Some(s) = self.current() {
-            s.link.fail(why.to_string(), for_viewer.to_string());
-        }
-    }
 }
 
 /// A connection that hasn't shown the password yet.

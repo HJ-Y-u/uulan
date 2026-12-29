@@ -2641,7 +2641,7 @@ impl UdpRx {
                 let tries = a.nack_tries[i];
                 // Fixed retry interval: backing off or capping tries was tested on a saturated
                 // link and only made keyframes take longer (or never) to complete.
-                if tries >= NACK_TRIES || (t != 0 && alive.saturating_sub(t) < retry) {
+                if tries == NACK_TRIES || (t != 0 && alive.saturating_sub(t) < retry) {
                     continue;
                 }
                 a.nacked_at[i] = alive;

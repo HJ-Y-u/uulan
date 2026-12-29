@@ -230,7 +230,6 @@ final class AppState: ObservableObject {
 
     private var connectionEpoch: UInt64 = 0
     private var saveConfigWork: DispatchWorkItem?
-    private var savePrefsWork: DispatchWorkItem?
 
     init() {
         MobileBridge.initialize()

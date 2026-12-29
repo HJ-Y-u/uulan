@@ -902,12 +902,6 @@ pub unsafe extern "C" fn uulan_net_visible(h: *const NetSession, visible: bool) 
     }
 }
 
-/// Older apps: on = the black cover, off.
-#[no_mangle]
-pub unsafe extern "C" fn uulan_net_privacy(h: *const NetSession, on: bool) {
-    uulan_net_privacy_mode(h, on as u8);
-}
-
 /// Privacy screen on the host: mode 0 off, 1 black cover, 2 displays dark (熄屏). The answer comes
 /// as UULAN_EV_PRIVACY, with what to tell the user.
 #[no_mangle]
@@ -1129,9 +1123,6 @@ pub struct UulanRegionUpdate {
     /// Copies taken from the first picture; the rest come from the second.
     pub first_copies: u32,
 }
-
-/// The most blocks of one packet, moves or copies (uulan_core::regions' limit).
-pub const REGION_MAX_RUNS: usize = 8192;
 
 /// Reads region packet `bytes` for frame `id` of a `w`×`h` canvas into `out`, its moves and copies
 /// into `moves` and `copies` (room for `cap` each). False if it isn't a valid one.

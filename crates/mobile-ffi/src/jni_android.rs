@@ -9,7 +9,7 @@
 //! direct ByteBuffer over our own memory (valid during `onFrame` only), so the receive thread
 //! allocates nothing on the Java heap per frame.
 
-use jni::objects::{GlobalRef, JByteArray, JClass, JIntArray, JLongArray, JMethodID, JObject, JShortArray, JString, JValue};
+use jni::objects::{GlobalRef, JClass, JIntArray, JLongArray, JMethodID, JObject, JShortArray, JString, JValue};
 use jni::signature::{Primitive, ReturnType};
 use jni::sys::{jboolean, jint, jlong, jvalue, JNI_VERSION_1_6};
 use jni::{JNIEnv, JavaVM};
@@ -18,12 +18,11 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::{
-    clip_decode_impl, files_cancel_all_impl, files_cancel_recv_impl, files_cancel_send_impl, files_download_impl,
-    files_fetch_impl, files_list_clip_impl, files_list_dir_impl, files_send_impl, files_transfer_status_impl,
-    mobile_build_params_impl, mobile_config_load_impl, mobile_config_save_impl, mobile_discover_impl,
-    mobile_init_impl, net_clipboard_files_impl, net_close_impl, net_connect_impl, net_info_impl, net_start_impl,
-    net_stats_impl, viewer_bind_net_impl, viewer_file_close_impl, viewer_file_connect_impl, viewer_offer_files_impl, viewer_offer_image_impl,
-    NetSession,
+    files_cancel_all_impl, files_cancel_recv_impl, files_cancel_send_impl, files_download_impl,
+    files_fetch_impl, files_list_dir_impl, files_send_impl, mobile_build_params_impl, mobile_config_load_impl,
+    mobile_config_save_impl, mobile_discover_impl, mobile_init_impl, net_clipboard_files_impl, net_close_impl,
+    net_connect_impl, net_info_impl, net_start_impl, net_stats_impl, viewer_bind_net_impl,
+    viewer_file_close_impl, viewer_file_connect_impl, viewer_offer_image_impl, NetSession,
 };
 use uulan_core::files::ClipFiles;
 use uulan_core::proto::ScrollKind;
@@ -260,15 +259,6 @@ pub extern "system" fn Java_com_uulan_app_core_UulanNative_updateCheck<'a>(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_uulan_app_core_UulanNative_streamOptions<'a>(
-    mut env: JNIEnv<'a>,
-    _class: JClass,
-) -> jni::sys::jstring {
-    let out = session_ui::stream_options_json().to_string();
-    new_jstring(&mut env, &out)
-}
-
-#[no_mangle]
 pub extern "system" fn Java_com_uulan_app_core_UulanNative_buildParams<'a>(
     mut env: JNIEnv<'a>,
     _class: JClass,
@@ -431,18 +421,6 @@ pub unsafe extern "system" fn Java_com_uulan_app_core_UulanNative_netKey(
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn Java_com_uulan_app_core_UulanNative_netIsPaste(
-    _env: JNIEnv,
-    _class: JClass,
-    handle: jlong,
-    scancode: jint,
-) -> jboolean {
-    let keep = session(handle);
-    let ptr = keep.as_ref().map_or(std::ptr::null(), Arc::as_ptr);
-    (!ptr.is_null() && (*ptr).input.is_paste(scancode as u16, (*ptr).info.host_os)) as jboolean
-}
-
-#[no_mangle]
 pub unsafe extern "system" fn Java_com_uulan_app_core_UulanNative_netMouseMove(
     _env: JNIEnv,
     _class: JClass,
@@ -595,20 +573,6 @@ pub unsafe extern "system" fn Java_com_uulan_app_core_UulanNative_netVisible(
     let ptr = keep.as_ref().map_or(std::ptr::null(), Arc::as_ptr);
     if !ptr.is_null() {
         (*ptr).input.set_visible(visible != 0);
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn Java_com_uulan_app_core_UulanNative_netPrivacy(
-    _env: JNIEnv,
-    _class: JClass,
-    handle: jlong,
-    on: jboolean,
-) {
-    let keep = session(handle);
-    let ptr = keep.as_ref().map_or(std::ptr::null(), Arc::as_ptr);
-    if !ptr.is_null() {
-        crate::privacy_ask(&*ptr, (on != 0) as u8);
     }
 }
 
@@ -851,24 +815,6 @@ pub unsafe extern "system" fn Java_com_uulan_app_core_UulanNative_netAudioPop(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_uulan_app_core_UulanNative_clipDecode<'a>(
-    mut env: JNIEnv<'a>,
-    _class: JClass,
-    data: JByteArray<'a>,
-) -> jni::sys::jstring {
-    if data.is_null() {
-        return std::ptr::null_mut();
-    }
-    let Ok(bytes) = env.convert_byte_array(&data) else {
-        return std::ptr::null_mut();
-    };
-    match clip_decode_impl(&bytes) {
-        Some(s) => new_jstring(&mut env, &s),
-        None => std::ptr::null_mut(),
-    }
-}
-
-#[no_mangle]
 pub extern "system" fn Java_com_uulan_app_core_UulanNative_viewerFileConnect<'a>(
     mut env: JNIEnv<'a>,
     _class: JClass,
@@ -904,20 +850,6 @@ pub unsafe extern "system" fn Java_com_uulan_app_core_UulanNative_viewerBindNet(
     let ptr = keep.as_ref().map_or(std::ptr::null(), Arc::as_ptr);
     if !ptr.is_null() {
         viewer_bind_net_impl(viewer as u64, &(*ptr).event_tx);
-    }
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_uulan_app_core_UulanNative_viewerOfferFiles<'a>(
-    mut env: JNIEnv<'a>,
-    _class: JClass,
-    viewer: jlong,
-    paths_json: JString<'a>,
-) -> jni::sys::jstring {
-    let s = jstr_to_string(&mut env, &paths_json);
-    match viewer_offer_files_impl(viewer as u64, &s) {
-        Some(out) => new_jstring(&mut env, &out),
-        None => std::ptr::null_mut(),
     }
 }
 
@@ -991,17 +923,6 @@ pub extern "system" fn Java_com_uulan_app_core_UulanNative_filesFetch<'a>(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_uulan_app_core_UulanNative_filesListClip<'a>(
-    mut env: JNIEnv<'a>,
-    _class: JClass,
-    viewer: jlong,
-    clip: jint,
-) -> jni::sys::jstring {
-    let out = files_list_clip_impl(viewer as u64, clip as u32);
-    new_jstring(&mut env, &out)
-}
-
-#[no_mangle]
 pub extern "system" fn Java_com_uulan_app_core_UulanNative_filesCancelSend(
     _env: JNIEnv,
     _class: JClass,
@@ -1026,14 +947,4 @@ pub extern "system" fn Java_com_uulan_app_core_UulanNative_filesCancelAll(
     viewer: jlong,
 ) -> jboolean {
     files_cancel_all_impl(viewer as u64) as jboolean
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_uulan_app_core_UulanNative_filesTransferStatus<'a>(
-    mut env: JNIEnv<'a>,
-    _class: JClass,
-    viewer: jlong,
-) -> jni::sys::jstring {
-    let out = files_transfer_status_impl(viewer as u64);
-    new_jstring(&mut env, &out)
 }
