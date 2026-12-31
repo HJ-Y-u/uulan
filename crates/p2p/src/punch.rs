@@ -37,6 +37,9 @@ use tokio::sync::{oneshot, watch, Notify};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::{interval, sleep, timeout, Interval};
 
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+mod six;
+
 /// Rounds over UDP, and tries over TCP: beside them from the second one on, or at once where there is
 /// nothing to try over UDP.
 pub const ROUNDS: u8 = 4;
@@ -628,7 +631,19 @@ impl Search<'_> {
     pub async fn through(&self, net: JoinHandle<Net>) -> Result<()> {
         let main = self.ep.bound_sockets().into_iter().find(|a| a.is_ipv4()).and_then(netwatch::socket_on).context("no IPv4")?;
         let (start, starts) = watch::channel(None);
-        tokio::try_join!(self.over_udp(&main, net, start), self.over_tcp(&main, starts)).map(drop)
+        let ipv4 = async { tokio::try_join!(self.over_udp(&main, net, start), self.over_tcp(&main, starts)).map(drop) };
+        #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+        {
+            // A failed TCP/STUN attempt must not cancel the IPv6 exchange.
+            // look() still stops all three as soon as iroh selects a path.
+            let (result, six) = tokio::join!(ipv4, self.over_six(&main));
+            if let Err(e) = six {
+                self.notes.add(format!("UDP6: {e:#}"));
+            }
+            result
+        }
+        #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+        ipv4.await
     }
 
     fn put(&self, main: &Arc<netwatch::UdpSocket>, way: Arc<dyn Detour>, name: SocketAddr, real: SocketAddr, here: Here, by: String) {
@@ -765,7 +780,7 @@ impl Search<'_> {
     }
 }
 
-/// u8 6, u8 try over TCP, the name (IPv4, u16 port).
+/// u8 6, u8 attempt number, the name (IPv4, u16 port). Also embedded in a UDP6 offer.
 fn name_message(n: u8, name: SocketAddr) -> Vec<u8> {
     let IpAddr::V4(ip) = name.ip() else { return Vec::new() };
     [&[6, n], &ip.octets()[..], &name.port().to_be_bytes()].concat()
@@ -922,6 +937,10 @@ impl Detour for Pair {
         let n = ready!(self.s.poll_recv_noq(cx, bufs, meta))?;
         for m in meta[..n].iter_mut().filter(|m| m.addr == self.real) {
             m.addr = self.name;
+            if self.real.is_ipv6() {
+                // This detour is presented to iroh under an IPv4 alias.
+                m.dst_ip = None;
+            }
         }
         Poll::Ready(Ok(n))
     }

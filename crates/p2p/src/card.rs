@@ -52,6 +52,24 @@ pub fn here() -> (Option<IpAddr>, Option<IpAddr>) {
     (four, six.filter(|a| matches!(a, IpAddr::V6(a) if a.segments()[0] & 0xE000 == 0x2000)))
 }
 
+/// Prefer the system's source address, but keep other prefixes on that same
+/// interface: a laptop can have both an old and a new lease after waking.
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+pub fn ipv6_sources() -> Vec<IpAddr> {
+    let mut ips: Vec<_> = here().1.into_iter().collect();
+    if let Some(n) = index() {
+        if let Some(nic) = netdev::get_interfaces().into_iter().find(|i| i.index == n) {
+            for a in nic.ipv6 {
+                let ip = IpAddr::V6(a.addr());
+                if !ips.contains(&ip) {
+                    ips.push(ip);
+                }
+            }
+        }
+    }
+    ips
+}
+
 /// For the log: the card, its addresses, and what has the routes if that isn't it.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn shown() -> String {
